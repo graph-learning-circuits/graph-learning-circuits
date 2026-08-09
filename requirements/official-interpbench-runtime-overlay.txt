@@ -1,0 +1,5 @@
+# This process-local overlay matches pinned ACDC while preserving the canonical MIB environment.
+torchtyping==0.1.5 \
+    --hash=sha256:429d76e16b08a2409226320565d557d4ba3d0d6f544db3e5dc4cf690ffa2a3bd
+typeguard==2.13.3 \
+    --hash=sha256:5e3e3be01e887e7eafae5af63d1f36c849aaa94e3a0112097312aabfa16284f1

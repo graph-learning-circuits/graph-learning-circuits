@@ -1,0 +1,417 @@
+{
+  "backend_grids_full": {
+    "dagformer": {
+      "dropout": [
+        0.0,
+        0.1
+      ],
+      "hidden_dim": [
+        64,
+        128
+      ],
+      "max_context_edges_per_batch": [
+        0
+      ],
+      "num_heads": [
+        4,
+        8
+      ],
+      "num_layers": [
+        2,
+        3
+      ],
+      "top_k": [
+        4,
+        8,
+        16
+      ],
+      "use_bn": [
+        true
+      ],
+      "use_gumbel": [
+        true
+      ]
+    },
+    "dirgnn": {
+      "dropout": [
+        0.0,
+        0.1
+      ],
+      "hidden_dim": [
+        64,
+        128
+      ],
+      "max_contexts_per_batch": [
+        1
+      ],
+      "num_layers": [
+        2,
+        3,
+        4,
+        6
+      ],
+      "top_k": [
+        4,
+        8,
+        16
+      ]
+    }
+  },
+  "description": "Machine-consumed freeze contract for the maintained line-graph HPO study: it digests the executable modular-selection catalog, the effective full-profile search grid, the pinned dependency submodules, the committed split and eval spec digests, and the resolved structural cross-validation folds so that any drift fails a locking test.",
+  "notes": {
+    "non_circularity": "This contract carries no digest of itself and no top-level frozen commit SHA. The freeze-manifest digest and the signed commit SHA are bound outside this file, in the campaign launch contract at sign-off.",
+    "paper_16_vs_structural_test": "The sealed structural test set holds 17 case IDs; the paper_16 eval contract holds 16 (it drops case id 39). Both are recorded distinctly.",
+    "residual_scale_init": "Fixed initialization default from DEFAULT_RESIDUAL_SCALE_INIT; verified absent from every profile grid, so it is never searched.",
+    "structural_split": "Data-derived fold membership resolved through build_staged_structural_program_split_manifest against the committed split spec and the staged case bank; null in a --no-resolve-folds dry run."
+  },
+  "paper_16_eval_case_ids": [
+    "3",
+    "4",
+    "8",
+    "11",
+    "13",
+    "18",
+    "19",
+    "20",
+    "21",
+    "26",
+    "29",
+    "33",
+    "34",
+    "35",
+    "36",
+    "37"
+  ],
+  "post_hpo_n_seeds": 5,
+  "residual_scale_init": 0.1,
+  "schema_version": 1,
+  "selection_metric": {
+    "direction": "max",
+    "name": "auroc"
+  },
+  "selections": [
+    {
+      "config_digest": "6a50bdec61f14df06b88a36517ee15c479395dfb3acfc6774e47cf262b0086d1",
+      "effective_full_config_count": 96,
+      "feature_alignment": "feature_attention",
+      "feature_creation": "raw_features",
+      "graph_connectivity": "observed_connectivity",
+      "graph_learning": "dagformer",
+      "graph_transformation": "line_digraph",
+      "name": "feature_attention_raw_line_dagformer"
+    },
+    {
+      "config_digest": "6a50bdec61f14df06b88a36517ee15c479395dfb3acfc6774e47cf262b0086d1",
+      "effective_full_config_count": 96,
+      "feature_alignment": "feature_attention",
+      "feature_creation": "raw_features",
+      "graph_connectivity": "no_edges",
+      "graph_learning": "dagformer",
+      "graph_transformation": "line_digraph",
+      "name": "feature_attention_raw_line_dagformer_no_edges"
+    },
+    {
+      "config_digest": "dbbb801b5439fbb771e111179ecc3e442cbff066c66f1805e438bdea91627879",
+      "effective_full_config_count": 48,
+      "feature_alignment": "feature_attention",
+      "feature_creation": "raw_features",
+      "graph_connectivity": "complete_dag",
+      "graph_learning": "dagformer",
+      "graph_transformation": "line_digraph",
+      "name": "feature_attention_raw_line_dagformer_complete_dag"
+    },
+    {
+      "config_digest": "6a50bdec61f14df06b88a36517ee15c479395dfb3acfc6774e47cf262b0086d1",
+      "effective_full_config_count": 96,
+      "feature_alignment": "feature_attention",
+      "feature_creation": "raw_features",
+      "graph_connectivity": "observed_connectivity",
+      "graph_learning": "dagformer",
+      "graph_transformation": "structural_heterograph",
+      "name": "feature_attention_raw_heterograph_dagformer"
+    },
+    {
+      "config_digest": "6a50bdec61f14df06b88a36517ee15c479395dfb3acfc6774e47cf262b0086d1",
+      "effective_full_config_count": 96,
+      "feature_alignment": "feature_attention",
+      "feature_creation": "raw_features",
+      "graph_connectivity": "no_edges",
+      "graph_learning": "dagformer",
+      "graph_transformation": "structural_heterograph",
+      "name": "feature_attention_raw_heterograph_dagformer_no_edges"
+    },
+    {
+      "config_digest": "dbbb801b5439fbb771e111179ecc3e442cbff066c66f1805e438bdea91627879",
+      "effective_full_config_count": 48,
+      "feature_alignment": "feature_attention",
+      "feature_creation": "raw_features",
+      "graph_connectivity": "complete_dag",
+      "graph_learning": "dagformer",
+      "graph_transformation": "structural_heterograph",
+      "name": "feature_attention_raw_heterograph_dagformer_complete_dag"
+    },
+    {
+      "config_digest": "26500f308cf91f2005d71559969e019e8aca04a5c80848247cb54db3732c2255",
+      "effective_full_config_count": 96,
+      "feature_alignment": "feature_attention",
+      "feature_creation": "raw_features",
+      "graph_connectivity": "observed_connectivity",
+      "graph_learning": "dirgnn",
+      "graph_transformation": "line_digraph",
+      "name": "feature_attention_raw_line_dirgnn"
+    },
+    {
+      "config_digest": "26500f308cf91f2005d71559969e019e8aca04a5c80848247cb54db3732c2255",
+      "effective_full_config_count": 96,
+      "feature_alignment": "feature_attention",
+      "feature_creation": "raw_features",
+      "graph_connectivity": "no_edges",
+      "graph_learning": "dirgnn",
+      "graph_transformation": "line_digraph",
+      "name": "feature_attention_raw_line_dirgnn_no_edges"
+    },
+    {
+      "config_digest": "26500f308cf91f2005d71559969e019e8aca04a5c80848247cb54db3732c2255",
+      "effective_full_config_count": 96,
+      "feature_alignment": "feature_attention",
+      "feature_creation": "raw_features",
+      "graph_connectivity": "observed_connectivity",
+      "graph_learning": "dirgnn",
+      "graph_transformation": "structural_heterograph",
+      "name": "feature_attention_raw_heterograph_dirgnn"
+    },
+    {
+      "config_digest": "26500f308cf91f2005d71559969e019e8aca04a5c80848247cb54db3732c2255",
+      "effective_full_config_count": 96,
+      "feature_alignment": "feature_attention",
+      "feature_creation": "raw_features",
+      "graph_connectivity": "no_edges",
+      "graph_learning": "dirgnn",
+      "graph_transformation": "structural_heterograph",
+      "name": "feature_attention_raw_heterograph_dirgnn_no_edges"
+    }
+  ],
+  "spec_digests": {
+    "config/interpbench_eval_contracts.json": "fd68335bafa661276b011c68f2dfe99b576db593f644fd570b495ae389a54c05",
+    "config/interpbench_structural_split.json": "eb938d72e8728d6e8d0e9b2618e615699d08df265a29d164519166cc662bc765"
+  },
+  "structural_split": {
+    "fold_membership": {
+      "0": [
+        "7",
+        "14",
+        "44",
+        "63",
+        "113",
+        "143",
+        "150",
+        "174"
+      ],
+      "1": [
+        "93",
+        "103",
+        "111",
+        "153",
+        "165",
+        "173",
+        "176"
+      ],
+      "2": [
+        "106",
+        "110",
+        "132",
+        "151",
+        "154",
+        "164"
+      ],
+      "3": [
+        "53",
+        "56",
+        "97",
+        "162",
+        "179"
+      ],
+      "4": [
+        "24",
+        "40",
+        "130",
+        "169"
+      ],
+      "5": [
+        "25",
+        "67",
+        "71",
+        "133"
+      ],
+      "6": [
+        "45",
+        "124",
+        "135",
+        "180"
+      ],
+      "7": [
+        "58",
+        "138",
+        "147",
+        "148"
+      ],
+      "8": [
+        "82",
+        "157",
+        "161",
+        "172"
+      ],
+      "9": [
+        "2",
+        "15",
+        "129",
+        "175"
+      ]
+    },
+    "leakage_excluded_case_count": 47,
+    "n_folds": 10,
+    "sealed_structural_test_case_ids": [
+      "3",
+      "4",
+      "8",
+      "11",
+      "13",
+      "18",
+      "19",
+      "20",
+      "21",
+      "26",
+      "29",
+      "33",
+      "34",
+      "35",
+      "36",
+      "37",
+      "39"
+    ],
+    "train_cv_case_count": 50,
+    "train_cv_case_ids": [
+      "2",
+      "7",
+      "14",
+      "15",
+      "24",
+      "25",
+      "40",
+      "44",
+      "45",
+      "53",
+      "56",
+      "58",
+      "63",
+      "67",
+      "71",
+      "82",
+      "93",
+      "97",
+      "103",
+      "106",
+      "110",
+      "111",
+      "113",
+      "124",
+      "129",
+      "130",
+      "132",
+      "133",
+      "135",
+      "138",
+      "143",
+      "147",
+      "148",
+      "150",
+      "151",
+      "153",
+      "154",
+      "157",
+      "161",
+      "162",
+      "164",
+      "165",
+      "169",
+      "172",
+      "173",
+      "174",
+      "175",
+      "176",
+      "179",
+      "180"
+    ]
+  },
+  "submodule_pin_map": [
+    {
+      "gitlink": "78560d76a2b70010f0d55be27828b190adbb5b81",
+      "kind": "code",
+      "path": "submodules/acdc"
+    },
+    {
+      "gitlink": "0b74956bbe472cf961deb8ae0ef574f725daca96",
+      "kind": "code",
+      "path": "submodules/auto-circuit"
+    },
+    {
+      "gitlink": "a8be0672eb09f5cfc31677d644b584474011ff7e",
+      "kind": "code",
+      "path": "submodules/dagformer"
+    },
+    {
+      "gitlink": "ed44cbfa255b543bb2d4da3d193ae97c9715c4f7",
+      "kind": "code",
+      "path": "submodules/iit"
+    },
+    {
+      "gitlink": "220791e4a9cd29957ed5edfa445e7c09152d7298",
+      "kind": "code",
+      "path": "submodules/interpbench"
+    },
+    {
+      "gitlink": "c18eb530f6443769405de309ea73e675d0826742",
+      "kind": "code",
+      "path": "submodules/mib-circuit-track"
+    },
+    {
+      "gitlink": "6f438d1b4f52f9576f15bfc6fad11284c60712eb",
+      "kind": "code",
+      "path": "submodules/tabpfn"
+    },
+    {
+      "gitlink": "98f4910e3966805c83d80eb087c7a4e3328171c6",
+      "kind": "code",
+      "path": "submodules/tracr"
+    },
+    {
+      "gitlink": "48abdd9749b568af1015bcee72ff19140063cc5e",
+      "kind": "code",
+      "path": "submodules/tracrbench"
+    }
+  ],
+  "support_example_limit": 4,
+  "tie_break_rule": {
+    "primary": "selection_metric",
+    "primary_direction": "max",
+    "secondary": "config_idx",
+    "secondary_order": "ascending",
+    "tertiary": "canonical_config_content_sha256",
+    "tertiary_order": "ascending"
+  },
+  "total_full_config_count": 864,
+  "trainer_grid_full": {
+    "cases_per_step": [
+      1
+    ],
+    "learning_rate": [
+      0.0001,
+      0.0003,
+      0.001
+    ],
+    "weight_decay": [
+      0.0,
+      0.0001
+    ]
+  }
+}

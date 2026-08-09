@@ -1,0 +1,440 @@
+{
+  "schema_version": 2,
+  "manifest_id": "log_raw_graph_hpo",
+  "protocol": {
+    "grid_search_profile": "full",
+    "default_hpo_profile": "full",
+    "hpo_seeds": [0],
+    "post_hpo_seeds": [0, 1, 2, 3, 4],
+    "arm_count": 26,
+    "selection_scope": "per_arm",
+    "winner_count": 18,
+    "promotion_eligibility": "per_arm",
+    "selection_metric": {"name": "auroc", "direction": "max"},
+    "selected_step_field": "selected_common_step",
+    "tie_break_rule": {
+      "primary": "selection_metric",
+      "primary_direction": "max",
+      "secondary": "config_idx",
+      "secondary_order": "ascending",
+      "tertiary": "canonical_config_content_sha256",
+      "tertiary_order": "ascending"
+    }
+  },
+  "hpo_profiles": {
+    "full": {
+      "fold_count": 10,
+      "row_indices_by_backend": {
+        "dagformer": [
+          0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+          16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+          32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+          48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+          64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+          80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95
+        ],
+        "dirgnn": [
+          0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+          16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+          32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+          48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+          64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+          80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95
+        ]
+      },
+      "design": {
+        "kind": "exhaustive_cartesian_grid",
+        "shared_across_sibling_arms": true
+      }
+    },
+    "screening": {
+      "fold_count": 5,
+      "row_indices_by_backend": {
+        "dagformer": [
+          0, 6, 11, 18, 21, 25, 31, 34, 36, 51, 53, 56, 62, 85, 89, 90, 92, 95
+        ],
+        "dirgnn": [
+          2, 11, 12, 16, 29, 30, 32, 39, 44, 51, 54, 63, 65, 68, 73, 85, 90, 95
+        ]
+      },
+      "design": {
+        "kind": "predeclared_balanced_maximin_categorical",
+        "shared_across_sibling_arms": true,
+        "minimum_pairwise_factor_distance": 2,
+        "marginal_level_counts": {
+          "dagformer": {
+            "learning_rate": [6, 6, 6],
+            "weight_decay": [9, 9],
+            "hidden_dim": [9, 9],
+            "num_layers": [9, 9],
+            "num_heads": [9, 9],
+            "dropout": [9, 9]
+          },
+          "dirgnn": {
+            "learning_rate": [6, 6, 6],
+            "weight_decay": [9, 9],
+            "hidden_dim": [9, 9],
+            "num_layers": [4, 4, 5, 5],
+            "dropout": [9, 9]
+          }
+        }
+      }
+    }
+  },
+  "split": {
+    "path": "config/interpbench_structural_split.json",
+    "sha256": "eb938d72e8728d6e8d0e9b2618e615699d08df265a29d164519166cc662bc765",
+    "name": "interpbench_paper_main_structural_split",
+    "version": 2,
+    "n_folds": 10,
+    "purpose": "training_grouped_cv_and_leakage_prevention_only"
+  },
+  "evaluation_inventory": {
+    "path": "config/interpbench_eval_contracts.json",
+    "sha256": "fd68335bafa661276b011c68f2dfe99b576db593f644fd570b495ae389a54c05",
+    "name": "paper_16",
+    "version": 1,
+    "case_count": 16
+  },
+  "freeze": {
+    "path": "config/line_graph_log_freeze.json",
+    "schema_version": 3
+  },
+  "primary_grids": {
+    "dagformer": {
+      "learning_rate": [0.0001, 0.0003, 0.001],
+      "weight_decay": [0.0, 0.0001],
+      "hidden_dim": [64, 128],
+      "num_layers": [2, 3],
+      "num_heads": [4, 8],
+      "dropout": [0.0, 0.1]
+    },
+    "dirgnn": {
+      "learning_rate": [0.0001, 0.0003, 0.001],
+      "weight_decay": [0.0, 0.0001],
+      "hidden_dim": [64, 128],
+      "num_layers": [2, 3, 4, 6],
+      "dropout": [0.0, 0.1]
+    }
+  },
+  "operator_contracts": {
+    "dagformer_candidate_a": {
+      "candidate": "A",
+      "hpo_config": {
+        "dagformer_attention_backend": "factorized",
+        "dagformer_random_feature_rank": 30,
+        "dagformer_projection_seed": 0,
+        "dagformer_numerical_stabilizer": 0.000001,
+        "dagformer_tau": 1.0
+      },
+      "fixed_runtime_config": {
+        "use_bn": true,
+        "use_gumbel": false,
+        "rb_order": 0,
+        "sat": 0,
+        "use_edge_loss": false
+      },
+      "semantic_contract": {
+        "version": 4,
+        "upstream_commit": "a8be0672eb09f5cfc31677d644b584474011ff7e",
+        "mask_plan_version": 1,
+        "feature_map": "pinned_softmax_random_features_pool_specific",
+        "query_additive_stabilizer": 0.000001,
+        "key_additive_stabilizer": 0.000001,
+        "query_stabilization_policy": "pinned_per_node_feature_max",
+        "key_stabilization_policy": "pinned_per_pool_feature_max",
+        "key_stabilization_gradient_policy": "upstream_attached",
+        "complete_dag_prefix_policy": "exclusive_running_max_with_rescaled_exponential_statistics",
+        "tie_selection": {
+          "scope": "destination_and_head",
+          "selected_source": "lowest_source_index",
+          "selected_maximum_gradient": "attached"
+        },
+        "complete_dag_singleton": {
+          "condition": "positive_numerical_stabilizer",
+          "output": "exact_predecessor_value",
+          "query_key_gradient": "zero"
+        },
+        "epsilon_policy": {
+          "feature_map": "additive_per_random_feature",
+          "complete_dag_prefix": "separate_count_and_value_sum_terms"
+        }
+      },
+      "projection_manifest": {
+        "schema_version": 1,
+        "provider": "canonical_factorized_runtime",
+        "binding_scope": "per_architecture_hpo_row",
+        "projection_seed_policy": "base_seed_plus_layer_index",
+        "required_key_fields": [
+          "upstream_commit",
+          "random_feature_rank",
+          "head_dimension",
+          "projection_base_seed",
+          "layer_index",
+          "projection_seed"
+        ],
+        "required_buffer_fields": ["key", "shape", "dtype", "sha256"]
+      },
+      "accumulation_dtype": "attention_and_relation_float32_for_float16_and_bfloat16",
+      "rank_policy": {
+        "status": "fixed_predeclared",
+        "rank": 30,
+        "selection_method": "fixed_predeclared_not_hpo",
+        "separate_rank_study_required": false
+      }
+    },
+    "quadratic": {
+      "hpo_config": {
+        "dagformer_attention_backend": "quadratic"
+      },
+      "fixed_runtime_config": {
+        "use_bn": true,
+        "use_gumbel": false,
+        "rb_order": 1,
+        "sat": 0,
+        "use_edge_loss": false
+      },
+      "semantic_contract": {
+        "version": 2,
+        "upstream_commit": "a8be0672eb09f5cfc31677d644b584474011ff7e",
+        "mask_plan_version": 1,
+        "feature_map": "exact_sparse_dot_product_softmax",
+        "quadratic_temperature_policy": "tau_ignored"
+      }
+    },
+    "dirgnn": {"implementation": "torch_geometric.nn.DirGNNConv(GraphConv)"},
+    "dirgnn_gcn": {
+      "implementation": "torch_geometric.nn.DirGNNConv(GCNConv)",
+      "hpo_config": {
+        "dirgnn_convolution": "gcn"
+      },
+      "semantic_contract": {
+        "operator_identity": "pyg_dirgnn_gcnconv",
+        "normalization": "source_outdegree_target_indegree_symmetric_per_directed_branch",
+        "add_self_loops": false,
+        "cached": false,
+        "improved": false,
+        "flow": "source_to_target"
+      }
+    },
+    "dirgnn_sage": {
+      "implementation": "torch_geometric.nn.DirGNNConv(SAGEConv)",
+      "hpo_config": {
+        "dirgnn_convolution": "sage"
+      },
+      "semantic_contract": {
+        "operator_identity": "pyg_dirgnn_sageconv",
+        "aggregation": "mean",
+        "branch_root_weight": false,
+        "project": false,
+        "normalize": false,
+        "neighbor_bias": false,
+        "root_policy": "one_shared_root"
+      }
+    },
+    "dirgnn_gat": {
+      "implementation": "torch_geometric.nn.DirGNNConv(GATConv)",
+      "hpo_config": {
+        "dirgnn_convolution": "gat"
+      },
+      "semantic_contract": {
+        "operator_identity": "pyg_dirgnn_gatconv",
+        "heads": 4,
+        "concat": true,
+        "per_head_out_channels": "hidden_channels_divided_by_heads",
+        "total_out_channels": "hidden_channels",
+        "add_self_loops": false,
+        "attention_dropout": 0.0,
+        "edge_dim": null,
+        "neighbor_bias": false,
+        "residual": false,
+        "negative_slope": 0.2,
+        "root_policy": "one_shared_root"
+      }
+    }
+  },
+  "arms": [
+    {
+      "name": "feature_attention_raw_line_dagformer",
+      "grid": "dagformer",
+      "operator": "dagformer_candidate_a",
+      "promotion_eligible": true,
+      "modular_selection": {"feature_creation": "raw_features", "feature_alignment": "feature_attention", "graph_transformation": "line_digraph", "graph_learning": "dagformer", "graph_connectivity": "observed_connectivity"}
+    },
+    {
+      "name": "feature_attention_raw_line_dagformer_no_edges",
+      "grid": "dagformer",
+      "operator": "dagformer_candidate_a",
+      "promotion_eligible": true,
+      "modular_selection": {"feature_creation": "raw_features", "feature_alignment": "feature_attention", "graph_transformation": "line_digraph", "graph_learning": "dagformer", "graph_connectivity": "no_edges"}
+    },
+    {
+      "name": "feature_attention_raw_line_dagformer_complete_dag",
+      "grid": "dagformer",
+      "operator": "dagformer_candidate_a",
+      "promotion_eligible": true,
+      "modular_selection": {"feature_creation": "raw_features", "feature_alignment": "feature_attention", "graph_transformation": "line_digraph", "graph_learning": "dagformer", "graph_connectivity": "complete_dag"}
+    },
+    {
+      "name": "feature_attention_raw_heterograph_dagformer",
+      "grid": "dagformer",
+      "operator": "dagformer_candidate_a",
+      "promotion_eligible": true,
+      "modular_selection": {"feature_creation": "raw_features", "feature_alignment": "feature_attention", "graph_transformation": "structural_heterograph", "graph_learning": "dagformer", "graph_connectivity": "observed_connectivity"}
+    },
+    {
+      "name": "feature_attention_raw_heterograph_dagformer_no_edges",
+      "grid": "dagformer",
+      "operator": "dagformer_candidate_a",
+      "promotion_eligible": true,
+      "modular_selection": {"feature_creation": "raw_features", "feature_alignment": "feature_attention", "graph_transformation": "structural_heterograph", "graph_learning": "dagformer", "graph_connectivity": "no_edges"}
+    },
+    {
+      "name": "feature_attention_raw_heterograph_dagformer_complete_dag",
+      "grid": "dagformer",
+      "operator": "dagformer_candidate_a",
+      "promotion_eligible": true,
+      "modular_selection": {"feature_creation": "raw_features", "feature_alignment": "feature_attention", "graph_transformation": "structural_heterograph", "graph_learning": "dagformer", "graph_connectivity": "complete_dag"}
+    },
+    {
+      "name": "feature_attention_raw_line_dirgnn",
+      "grid": "dirgnn",
+      "operator": "dirgnn",
+      "promotion_eligible": true,
+      "modular_selection": {"feature_creation": "raw_features", "feature_alignment": "feature_attention", "graph_transformation": "line_digraph", "graph_learning": "dirgnn", "graph_connectivity": "observed_connectivity"}
+    },
+    {
+      "name": "feature_attention_raw_line_dirgnn_no_edges",
+      "grid": "dirgnn",
+      "operator": "dirgnn",
+      "promotion_eligible": true,
+      "modular_selection": {"feature_creation": "raw_features", "feature_alignment": "feature_attention", "graph_transformation": "line_digraph", "graph_learning": "dirgnn", "graph_connectivity": "no_edges"}
+    },
+    {
+      "name": "feature_attention_raw_heterograph_dirgnn",
+      "grid": "dirgnn",
+      "operator": "dirgnn",
+      "promotion_eligible": true,
+      "modular_selection": {"feature_creation": "raw_features", "feature_alignment": "feature_attention", "graph_transformation": "structural_heterograph", "graph_learning": "dirgnn", "graph_connectivity": "observed_connectivity"}
+    },
+    {
+      "name": "feature_attention_raw_heterograph_dirgnn_no_edges",
+      "grid": "dirgnn",
+      "operator": "dirgnn",
+      "promotion_eligible": true,
+      "modular_selection": {"feature_creation": "raw_features", "feature_alignment": "feature_attention", "graph_transformation": "structural_heterograph", "graph_learning": "dirgnn", "graph_connectivity": "no_edges"}
+    },
+    {
+      "name": "feature_attention_raw_line_dagformer_quadratic",
+      "grid": "dagformer",
+      "operator": "quadratic",
+      "promotion_eligible": true,
+      "modular_selection": {"feature_creation": "raw_features", "feature_alignment": "feature_attention", "graph_transformation": "line_digraph", "graph_learning": "dagformer", "graph_connectivity": "observed_connectivity"}
+    },
+    {
+      "name": "feature_attention_raw_line_dagformer_no_edges_quadratic",
+      "grid": "dagformer",
+      "operator": "quadratic",
+      "promotion_eligible": true,
+      "modular_selection": {"feature_creation": "raw_features", "feature_alignment": "feature_attention", "graph_transformation": "line_digraph", "graph_learning": "dagformer", "graph_connectivity": "no_edges"}
+    },
+    {
+      "name": "feature_attention_raw_heterograph_dagformer_quadratic",
+      "grid": "dagformer",
+      "operator": "quadratic",
+      "promotion_eligible": true,
+      "modular_selection": {"feature_creation": "raw_features", "feature_alignment": "feature_attention", "graph_transformation": "structural_heterograph", "graph_learning": "dagformer", "graph_connectivity": "observed_connectivity"}
+    },
+    {
+      "name": "feature_attention_raw_heterograph_dagformer_no_edges_quadratic",
+      "grid": "dagformer",
+      "operator": "quadratic",
+      "promotion_eligible": true,
+      "modular_selection": {"feature_creation": "raw_features", "feature_alignment": "feature_attention", "graph_transformation": "structural_heterograph", "graph_learning": "dagformer", "graph_connectivity": "no_edges"}
+    },
+    {
+      "name": "feature_attention_raw_line_dirgnn_gcn",
+      "grid": "dirgnn",
+      "operator": "dirgnn_gcn",
+      "promotion_eligible": true,
+      "modular_selection": {"feature_creation": "raw_features", "feature_alignment": "feature_attention", "graph_transformation": "line_digraph", "graph_learning": "dirgnn", "graph_connectivity": "observed_connectivity"}
+    },
+    {
+      "name": "feature_attention_raw_line_dirgnn_no_edges_gcn",
+      "grid": "dirgnn",
+      "operator": "dirgnn_gcn",
+      "promotion_eligible": true,
+      "modular_selection": {"feature_creation": "raw_features", "feature_alignment": "feature_attention", "graph_transformation": "line_digraph", "graph_learning": "dirgnn", "graph_connectivity": "no_edges"}
+    },
+    {
+      "name": "feature_attention_raw_heterograph_dirgnn_gcn",
+      "grid": "dirgnn",
+      "operator": "dirgnn_gcn",
+      "promotion_eligible": true,
+      "modular_selection": {"feature_creation": "raw_features", "feature_alignment": "feature_attention", "graph_transformation": "structural_heterograph", "graph_learning": "dirgnn", "graph_connectivity": "observed_connectivity"}
+    },
+    {
+      "name": "feature_attention_raw_heterograph_dirgnn_no_edges_gcn",
+      "grid": "dirgnn",
+      "operator": "dirgnn_gcn",
+      "promotion_eligible": true,
+      "modular_selection": {"feature_creation": "raw_features", "feature_alignment": "feature_attention", "graph_transformation": "structural_heterograph", "graph_learning": "dirgnn", "graph_connectivity": "no_edges"}
+    },
+    {
+      "name": "feature_attention_raw_line_dirgnn_sage",
+      "grid": "dirgnn",
+      "operator": "dirgnn_sage",
+      "promotion_eligible": false,
+      "modular_selection": {"feature_creation": "raw_features", "feature_alignment": "feature_attention", "graph_transformation": "line_digraph", "graph_learning": "dirgnn", "graph_connectivity": "observed_connectivity"}
+    },
+    {
+      "name": "feature_attention_raw_line_dirgnn_no_edges_sage",
+      "grid": "dirgnn",
+      "operator": "dirgnn_sage",
+      "promotion_eligible": false,
+      "modular_selection": {"feature_creation": "raw_features", "feature_alignment": "feature_attention", "graph_transformation": "line_digraph", "graph_learning": "dirgnn", "graph_connectivity": "no_edges"}
+    },
+    {
+      "name": "feature_attention_raw_heterograph_dirgnn_sage",
+      "grid": "dirgnn",
+      "operator": "dirgnn_sage",
+      "promotion_eligible": false,
+      "modular_selection": {"feature_creation": "raw_features", "feature_alignment": "feature_attention", "graph_transformation": "structural_heterograph", "graph_learning": "dirgnn", "graph_connectivity": "observed_connectivity"}
+    },
+    {
+      "name": "feature_attention_raw_heterograph_dirgnn_no_edges_sage",
+      "grid": "dirgnn",
+      "operator": "dirgnn_sage",
+      "promotion_eligible": false,
+      "modular_selection": {"feature_creation": "raw_features", "feature_alignment": "feature_attention", "graph_transformation": "structural_heterograph", "graph_learning": "dirgnn", "graph_connectivity": "no_edges"}
+    },
+    {
+      "name": "feature_attention_raw_line_dirgnn_gat",
+      "grid": "dirgnn",
+      "operator": "dirgnn_gat",
+      "promotion_eligible": false,
+      "modular_selection": {"feature_creation": "raw_features", "feature_alignment": "feature_attention", "graph_transformation": "line_digraph", "graph_learning": "dirgnn", "graph_connectivity": "observed_connectivity"}
+    },
+    {
+      "name": "feature_attention_raw_line_dirgnn_no_edges_gat",
+      "grid": "dirgnn",
+      "operator": "dirgnn_gat",
+      "promotion_eligible": false,
+      "modular_selection": {"feature_creation": "raw_features", "feature_alignment": "feature_attention", "graph_transformation": "line_digraph", "graph_learning": "dirgnn", "graph_connectivity": "no_edges"}
+    },
+    {
+      "name": "feature_attention_raw_heterograph_dirgnn_gat",
+      "grid": "dirgnn",
+      "operator": "dirgnn_gat",
+      "promotion_eligible": false,
+      "modular_selection": {"feature_creation": "raw_features", "feature_alignment": "feature_attention", "graph_transformation": "structural_heterograph", "graph_learning": "dirgnn", "graph_connectivity": "observed_connectivity"}
+    },
+    {
+      "name": "feature_attention_raw_heterograph_dirgnn_no_edges_gat",
+      "grid": "dirgnn",
+      "operator": "dirgnn_gat",
+      "promotion_eligible": false,
+      "modular_selection": {"feature_creation": "raw_features", "feature_alignment": "feature_attention", "graph_transformation": "structural_heterograph", "graph_learning": "dirgnn", "graph_connectivity": "no_edges"}
+    }
+  ]
+}

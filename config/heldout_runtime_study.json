@@ -1,0 +1,128 @@
+{
+  "schema_version": 1,
+  "study_id": "log-heldout-runtime-paper16",
+  "implementation_base_commit": "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a",
+  "merge_target": "main",
+  "runtime_inventory": "paper_16",
+  "official_evaluator": {
+    "status": "bound",
+    "module": "mi.evaluation.official_interpbench_evaluation",
+    "callable": "evaluate_official_interpbench_scores",
+    "schema_version": 1,
+    "spec_sha256": "9fdbe694d125481b602a1c305b1fcc1ff7d3080ab4d8a6f2e047c71b5aada3aa",
+    "supported_inventory": "paper_16",
+    "interpbench_gitlink": "220791e4a9cd29957ed5edfa445e7c09152d7298"
+  },
+  "measurement": {
+    "headline_field": "cuda_synchronized_end_to_end_wall_time_s",
+    "headline_scope": "fresh_process_start_through_model_or_checkpoint_load_method_execution_and_official_evaluation",
+    "cuda_synchronized": true,
+    "headline_process_boundary": "fresh_process_per_observation_including_imports_adapter_startup_and_model_or_checkpoint_load",
+    "headline_method_symmetry": "identical_boundaries_for_every_method",
+    "stage_breakdown_role": "supplemental_not_a_reconstructed_headline",
+    "measured_repetitions_per_cache_regime": 5,
+    "warmup_repetitions": 1,
+    "cache_regimes": [
+      {
+        "id": "cold_cache_fresh_process",
+        "process_policy": "fresh_process_per_measured_repetition",
+        "study_owned_cache_policy": "empty_derived_cache_namespace_per_repetition",
+        "immutable_input_policy": "prematerialized_and_verified_before_headline_timer",
+        "operating_system_page_cache": "not_reset_and_recorded_as_uncontrolled"
+      },
+      {
+        "id": "warm_cache_fresh_process",
+        "process_policy": "fresh_process_per_measured_repetition",
+        "study_owned_cache_policy": "reuse_one_namespace_after_one_successful_unmeasured_prime",
+        "immutable_input_policy": "prematerialized_and_verified_before_headline_timer",
+        "operating_system_page_cache": "not_reset_and_recorded_as_uncontrolled"
+      }
+    ],
+    "automatic_retry": false,
+    "reported_retry_policy": "no_replacement_retry"
+  },
+  "timeout_policy": {
+    "status": "blocked",
+    "launch_blocker_id": "source_bound_nonheldout_timeout_calibration",
+    "stale_heldout_smoke_allowed": false,
+    "required_measurement_scope": "fresh_process_start_through_model_or_checkpoint_load_method_execution_and_official_evaluation",
+    "required_evaluator_scope": "source_bound_nonheldout_evaluator",
+    "derivation": "per_method_or_arm_maximum_successful_development_wall_time_times_four_rounded_up_to_900_seconds",
+    "minimum_timeout_seconds": 1800,
+    "maximum_timeout_seconds": 86400
+  },
+  "learned_checkpoint_policy": {
+    "runtime_seed_id": 0,
+    "checkpoint_policy": "best",
+    "binding_mode": "independent_per_arm",
+    "timing_uncertainty_source": "measurement_repetitions_not_promotion_seeds",
+    "accuracy_seed_ids": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    "campaign_arm_count": 12,
+    "dagformer_arm_count": 6,
+    "dagformer_contract": {
+      "candidate": "A",
+      "attention_backend": "factorized",
+      "tau": 1.0
+    }
+  },
+  "scheduling": {
+    "full_runtime": {
+      "device_type": "cuda",
+      "allocated_gpu_count": 1,
+      "cpu_fallback": false
+    },
+    "development_timeout_calibration": {
+      "device_type": "cuda",
+      "allocated_gpu_count": 1,
+      "cpu_fallback": false
+    }
+  },
+  "aggregation": {
+    "primary_cell_statistic": "median",
+    "uncertainty": "interquartile_range_with_minimum_and_maximum",
+    "required_successful_repetitions": 5,
+    "case_aggregation": "median_of_complete_case_medians_with_interquartile_range",
+    "hardware_pooling": "forbidden_across_hardware_class_keys",
+    "failed_or_missing_repetitions": "explicit_and_never_imputed",
+    "incomplete_cell_policy": "no_headline_value",
+    "incomplete_inventory_policy": "no_inventory_headline"
+  },
+  "failure_policy": {
+    "states": [
+      "failed",
+      "timed_out",
+      "out_of_memory",
+      "preempted",
+      "node_failure",
+      "cancelled",
+      "source_mismatch",
+      "environment_mismatch",
+      "model_mismatch",
+      "device_mismatch",
+      "cache_mismatch",
+      "evaluator_mismatch",
+      "invalid_artifact",
+      "missing"
+    ],
+    "preserve_provenance_on_failure": true,
+    "imputation": "forbidden",
+    "reported_retry_policy": "no_replacement_retry",
+    "failed_attempts_remain_final_observations": true
+  },
+  "one_time_accounting": {
+    "learned_method_scopes": [
+      "training_and_hyperparameter_optimization",
+      "feature_bank_materialization",
+      "checkpoint_promotion"
+    ],
+    "include_one_time_costs_in_heldout_headline": false,
+    "default_amortization": "none",
+    "reporting": "separate_ledger_alongside_heldout_prediction"
+  }
+}

@@ -1,0 +1,14 @@
+* text=auto eol=lf
+
+*.pdf binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.pt binary
+*.pth binary
+*.safetensors binary
+*.npz binary
+*.npy binary
+*.pkl binary
+*.pickle binary

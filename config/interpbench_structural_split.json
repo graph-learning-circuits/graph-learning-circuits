@@ -1,0 +1,68 @@
+{
+  "name": "interpbench_paper_main_structural_split",
+  "version": 2,
+  "benchmark": "interpbench",
+  "canonicalizer_version": 1,
+  "n_folds": 10,
+  "min_primitive_support_groups": 2,
+  "protocol_counts": {
+    "candidate_case_count": 114,
+    "original_interpbench_case_count": 84,
+    "validated_additional_case_count": 30,
+    "selector_expanded_held_out_case_ids": [
+      "3",
+      "4",
+      "8",
+      "11",
+      "13",
+      "18",
+      "19",
+      "20",
+      "21",
+      "26",
+      "29",
+      "33",
+      "34",
+      "35",
+      "36",
+      "37",
+      "39"
+    ],
+    "leakage_excluded_case_count": 47,
+    "train_cv_case_count": 50,
+    "train_cv_leakage_group_count": 31,
+    "train_cv_original_interpbench_case_count": 26,
+    "train_cv_additional_case_count": 24,
+    "min_validation_cases_per_fold": 4,
+    "max_validation_cases_per_fold": 8
+  },
+  "held_out_families": [
+    {
+      "family_name": "paper_main_tracr_cases",
+      "representative_case_ids": [
+        "3",
+        "4",
+        "8",
+        "11",
+        "13",
+        "18",
+        "19",
+        "20",
+        "21",
+        "26",
+        "29",
+        "33",
+        "34",
+        "35",
+        "36",
+        "37"
+      ]
+    }
+  ],
+  "notes": [
+    "The structural seal is defined on program skeletons, not on exact low-level circuits.",
+    "The representative case IDs are the 16 main Tracr cases reported in the InterpBench paper.",
+    "Selector-expanded structural-family cases are held out or excluded from train and CV, but they are not identical to the paper-aligned reporting inventory.",
+    "Named InterpBench evaluation contracts define the reported evaluation inventories separately from this structural seal."
+  ]
+}

@@ -1,0 +1,48 @@
+{
+  "default_contract": "paper_16",
+  "contracts": [
+    {
+      "name": "paper_16",
+      "version": 1,
+      "benchmark": "interpbench",
+      "scope": "paper_aligned",
+      "kind": "explicit_case_ids",
+      "case_ids": [
+        "3",
+        "4",
+        "8",
+        "11",
+        "13",
+        "18",
+        "19",
+        "20",
+        "21",
+        "26",
+        "29",
+        "33",
+        "34",
+        "35",
+        "36",
+        "37"
+      ],
+      "split_alias": "paper_aligned_eval",
+      "notes": [
+        "This is the primary paper-aligned InterpBench evaluation contract.",
+        "It covers the 16 non-IOI cases used for the InterpBench paper circuit-discovery comparison.",
+        "IOI comparisons against published baselines should use the MIB task named interpbench_ioi."
+      ]
+    },
+    {
+      "name": "paper_structural_family",
+      "version": 1,
+      "benchmark": "interpbench",
+      "scope": "structural_family",
+      "kind": "structural_test_case_ids",
+      "split_alias": "structural_family_eval",
+      "notes": [
+        "This optional secondary contract evaluates the selector-expanded structural-family RASP holdout.",
+        "It is reported separately from the primary paper-aligned contract."
+      ]
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+[submodule "submodules/auto-circuit"]
+	path = submodules/auto-circuit
+	url = https://github.com/FlyingPumba/auto-circuit.git
+[submodule "submodules/interpbench"]
+	path = submodules/interpbench
+	url = https://github.com/FlyingPumba/InterpBench.git
+[submodule "submodules/tracr"]
+	path = submodules/tracr
+	url = https://github.com/FlyingPumba/tracr.git
+[submodule "submodules/dagformer"]
+	path = submodules/dagformer
+	url = https://github.com/LUOyk1999/DAGformer.git
+[submodule "submodules/tracrbench"]
+	path = submodules/tracrbench
+	url = https://github.com/HannesThurnherr/TracrBench
+[submodule "submodules/tabpfn"]
+	path = submodules/tabpfn
+	url = https://github.com/PriorLabs/TabPFN.git
+[submodule "submodules/acdc"]
+	path = submodules/acdc
+	url = https://github.com/FlyingPumba/Automatic-Circuit-Discovery.git
+[submodule "submodules/iit"]
+	path = submodules/iit
+	url = https://github.com/cybershiptrooper/iit.git
+[submodule "submodules/mib-circuit-track"]
+	path = submodules/mib-circuit-track
+	url = https://github.com/cisnlp/MIB-circuit-track.git
