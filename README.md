@@ -1,6 +1,6 @@
 # Can Graph Learning Learn Circuits?
 
-This is the official repository for the paper *Can Graph Learning Learn Circuits?* ([arXiv: coming soon](https://arxiv.org/)).
+This is the official repository for the paper *Can Graph Learning Learn Circuits?* ([arXiv:2608.08536](https://arxiv.org/abs/2608.08536)).
 
 ## Contents
 
@@ -84,4 +84,16 @@ python -u scripts/line_graph/aggregate_log_post_hpo.py --help
 
 ## Citation
 
-Please cite the accompanying paper, [arXiv: coming soon](https://arxiv.org/).
+Please cite the accompanying paper:
+
+```bibtex
+@misc{10.48550/arXiv.2608.08536,
+      title={Can Graph Learning Learn Circuits?}, 
+      author={Chester Tan and Moritz Lampert and Courtney Maynard and Ankit Ramakrishnan and Tina Eliassi-Rad and Ingo Scholtes},
+      year={2026},
+      eprint={2608.08536},
+      archivePrefix={arXiv},
+      primaryClass={cs.LG},
+      url={https://arxiv.org/abs/2608.08536}, 
+}
+```
