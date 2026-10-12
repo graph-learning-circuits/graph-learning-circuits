@@ -1,8 +1,4 @@
-"""Turning graph states into one score per component edge.
-
-Every backend ends here, so the readout and pooling are the same whatever
-graph representation produced the states.
-"""
+"""Pool graph states and predict one score per component edge."""
 
 from __future__ import annotations
 
@@ -12,28 +8,6 @@ import torch
 from torch import Tensor, nn
 
 from mi.importance.learned.prompt_pooling import DeepSetsPool, PromptPoolDeepSetsReducer
-
-
-ENDPOINT_POOL_ROLE_CONDITIONED_DEEPSETS = (
-    "role_conditioned_deepsets_mean_log_count"
-)
-ENDPOINT_POOL_FIXED_MEAN = "fixed_mean"
-ENDPOINT_POOLING_CHOICES = (
-    ENDPOINT_POOL_ROLE_CONDITIONED_DEEPSETS,
-    ENDPOINT_POOL_FIXED_MEAN,
-)
-
-ENDPOINT_COMBINE_ORDERED_MLP = "ordered_source_destination_mlp"
-ENDPOINT_COMBINE_LEGACY_INTERACTIONS = (
-    "source_destination_product_absdiff_mlp"
-)
-ENDPOINT_COMBINER_CHOICES = (
-    ENDPOINT_COMBINE_ORDERED_MLP,
-    ENDPOINT_COMBINE_LEGACY_INTERACTIONS,
-)
-
-SOURCE_ENDPOINT_ROLE = 0
-DESTINATION_ENDPOINT_ROLE = 1
 
 
 def _positive_integer(name: str, value: int) -> int:
@@ -49,43 +23,87 @@ def _positive_integer(name: str, value: int) -> int:
 
 
 class ComponentEdgePromptClassifier(nn.Module):
-    """Pools over positions and support examples, then scores each component edge.
+    """Pool component edge states over positions and support examples, then score each edge.
 
-    States must already be per component edge, shaped
-    ``[..., component_edges, hidden_channels]``, whatever graph the backend
-    encoded.
-    Each trained configuration owns its own instance, so nothing is shared
-    between configurations.
+    Inputs have shape ``[..., component_edges, hidden_channels]``.
     """
 
-    def __init__(self, *, hidden_channels: int, out_channels: int) -> None:
+    def __init__(
+        self,
+        *,
+        hidden_channels: int,
+        out_channels: int,
+        edge_skip_channels: int = 0,
+    ) -> None:
         super().__init__()
-        self.hidden_channels = _positive_integer("hidden_channels", hidden_channels)
+        self.state_channels = _positive_integer("hidden_channels", hidden_channels)
+        if isinstance(edge_skip_channels, bool) or int(edge_skip_channels) < 0:
+            raise ValueError("edge_skip_channels must be a non-negative integer.")
+        self.edge_skip_channels = int(edge_skip_channels)
+        self.hidden_channels = self.state_channels + self.edge_skip_channels
         self.out_channels = _positive_integer("out_channels", out_channels)
         self.position_pool = DeepSetsPool(self.hidden_channels)
         self.support_pool = DeepSetsPool(self.hidden_channels)
         self.classifier = nn.Linear(self.hidden_channels, self.out_channels)
 
+    def combine_edge_skip(
+        self,
+        component_edge_states: Tensor,
+        edge_skip: Tensor | None,
+    ) -> Tensor:
+        """Concatenate the edge skip features to the component edge states."""
+        if int(component_edge_states.shape[-1]) != self.state_channels:
+            raise ValueError(
+                f"Component edge state width {int(component_edge_states.shape[-1])} "
+                f"does not match hidden_channels {self.state_channels}."
+            )
+        if self.edge_skip_channels == 0:
+            if edge_skip is not None:
+                raise ValueError("edge_skip must be None when edge_skip_channels is 0.")
+            return component_edge_states
+        if edge_skip is None:
+            raise ValueError(
+                "edge_skip is required when edge_skip_channels is positive."
+            )
+        if tuple(edge_skip.shape[:-1]) != tuple(component_edge_states.shape[:-1]):
+            raise ValueError(
+                "Component edge states and edge_skip must have the same leading dimensions."
+            )
+        if int(edge_skip.shape[-1]) != self.edge_skip_channels:
+            raise ValueError(
+                f"Expected edge_skip width {self.edge_skip_channels}, "
+                f"got {int(edge_skip.shape[-1])}."
+            )
+        return torch.cat(
+            (
+                component_edge_states,
+                edge_skip.to(
+                    device=component_edge_states.device,
+                    dtype=component_edge_states.dtype,
+                ),
+            ),
+            dim=-1,
+        )
+
     def prompt_pool_reducer(self) -> PromptPoolDeepSetsReducer:
-        """Return the reducer backed by this module's registered poolers."""
+        """Return a reducer that uses the position pool and support example pool of this module."""
         return PromptPoolDeepSetsReducer(
             position_pool=self.position_pool,
             support_pool=self.support_pool,
         )
 
     def pool_singleton_prompt(self, component_edge_states: Tensor) -> Tensor:
-        """Apply both prompt-pooling stages to one support-position context."""
+        """Pool the component edge states of one context."""
         if component_edge_states.ndim != 2:
             raise ValueError(
-                "Singleton component-edge states must have shape "
+                "Expected component edge states of shape "
                 "[component_edges, hidden_channels], got "
                 f"{tuple(component_edge_states.shape)}."
             )
         if int(component_edge_states.shape[-1]) != self.hidden_channels:
             raise ValueError(
-                "Component-edge hidden width does not match the shared prompt pool: "
-                f"expected {self.hidden_channels}, got "
-                f"{int(component_edge_states.shape[-1])}."
+                f"Expected component edge states of width {self.hidden_channels}, "
+                f"got {int(component_edge_states.shape[-1])}."
             )
         singleton_states = component_edge_states.unsqueeze(0).unsqueeze(0)
         position_mask = torch.ones(
@@ -100,11 +118,11 @@ class ComponentEdgePromptClassifier(nn.Module):
         )
 
     def score_singleton_prompt(self, component_edge_states: Tensor) -> Tensor:
-        """Pool and classify one support-position component-edge context."""
+        """Pool and score the component edge states of one context."""
         return self.score(self.pool_singleton_prompt(component_edge_states))
 
     def score(self, pooled_component_edges: Tensor) -> Tensor:
-        """Classify pooled component-edge representations."""
+        """Score pooled component edge states."""
         if pooled_component_edges.ndim != 2:
             raise ValueError(
                 "ComponentEdgePromptClassifier expects pooled states with shape "
@@ -112,14 +130,14 @@ class ComponentEdgePromptClassifier(nn.Module):
             )
         if int(pooled_component_edges.shape[-1]) != self.hidden_channels:
             raise ValueError(
-                "Component-edge hidden width does not match the shared classifier: "
-                f"expected {self.hidden_channels}, got {int(pooled_component_edges.shape[-1])}."
+                f"Expected pooled states of width {self.hidden_channels}, "
+                f"got {int(pooled_component_edges.shape[-1])}."
             )
         return self.classifier(pooled_component_edges)
 
 
 class IdentityComponentEdgeReadout(nn.Module):
-    """Identity readout for graph objects that already represent component edges."""
+    """Return graph states unchanged when the graph nodes are component edges."""
 
     def __init__(self, hidden_channels: int) -> None:
         super().__init__()
@@ -134,194 +152,8 @@ class IdentityComponentEdgeReadout(nn.Module):
         return graph_hidden
 
 
-class IndexedComponentEdgeReadout(nn.Module):
-    """Select component-edge objects from a heterogeneous graph state tensor."""
-
-    def __init__(self, hidden_channels: int) -> None:
-        super().__init__()
-        self.hidden_channels = _positive_integer("hidden_channels", hidden_channels)
-
-    def forward(self, graph_hidden: Tensor, *, component_edge_indices: Tensor) -> Tensor:
-        if graph_hidden.ndim < 2 or int(graph_hidden.shape[-1]) != self.hidden_channels:
-            raise ValueError(
-                "IndexedComponentEdgeReadout expects graph states with shape "
-                f"[..., graph_objects, {self.hidden_channels}], got {tuple(graph_hidden.shape)}."
-            )
-        if component_edge_indices.ndim != 1:
-            raise ValueError(
-                "component_edge_indices must be one-dimensional, got "
-                f"{tuple(component_edge_indices.shape)}."
-            )
-        return graph_hidden.index_select(
-            -2,
-            component_edge_indices.to(device=graph_hidden.device, dtype=torch.long),
-        )
-
-
-def _validate_ragged_endpoint_metadata(
-    hidden: Tensor,
-    *,
-    ptr: Tensor,
-    indices: Tensor,
-    endpoint_name: str,
-) -> None:
-    """Validate one ragged endpoint index on the host-facing API boundary."""
-    if hidden.ndim < 2:
-        raise ValueError(
-            "Neuron endpoint hidden states must have shape [..., neurons, hidden_channels], "
-            f"got {tuple(hidden.shape)}."
-        )
-    if ptr.ndim != 1:
-        raise ValueError(
-            f"{endpoint_name} endpoint ptr must be one-dimensional, got {tuple(ptr.shape)}."
-        )
-    if indices.ndim != 1:
-        raise ValueError(
-            f"{endpoint_name} endpoint indices must be one-dimensional, got {tuple(indices.shape)}."
-        )
-    integer_dtypes = {
-        torch.int8,
-        torch.int16,
-        torch.int32,
-        torch.int64,
-        torch.uint8,
-    }
-    if ptr.dtype not in integer_dtypes or indices.dtype not in integer_dtypes:
-        raise TypeError(f"{endpoint_name} endpoint ptr and indices must use integer dtypes.")
-    host_ptr = ptr.detach().to(device="cpu", dtype=torch.long)
-    host_indices = indices.detach().to(device="cpu", dtype=torch.long)
-    if int(host_ptr.numel()) == 0 or int(host_ptr[0].item()) != 0:
-        raise ValueError(f"{endpoint_name} endpoint ptr must start at zero.")
-    if int(host_ptr[-1].item()) != int(host_indices.numel()):
-        raise ValueError(
-            f"{endpoint_name} endpoint ptr must end at the index count "
-            f"{int(host_indices.numel())}."
-        )
-    lengths = host_ptr[1:] - host_ptr[:-1]
-    if bool((lengths < 0).any().item()):
-        raise ValueError(f"{endpoint_name} endpoint ptr must be nondecreasing.")
-    if bool((lengths == 0).any().item()):
-        raise ValueError(f"{endpoint_name} endpoint sets must be nonempty.")
-    if int(host_indices.numel()) > 0:
-        num_neurons = int(hidden.shape[-2])
-        if bool(((host_indices < 0) | (host_indices >= num_neurons)).any().item()):
-            raise IndexError(
-                f"{endpoint_name} endpoint indices must lie in [0, {num_neurons})."
-            )
-
-
-def _ragged_segment_ids(
-    ptr: Tensor,
-    *,
-    device: torch.device,
-    num_indices: int,
-) -> tuple[Tensor, Tensor]:
-    target_ptr = ptr.to(device=device, dtype=torch.long)
-    lengths = target_ptr[1:] - target_ptr[:-1]
-    segment_ids = torch.repeat_interleave(
-        torch.arange(int(lengths.numel()), device=device, dtype=torch.long),
-        lengths,
-        output_size=int(num_indices),
-    )
-    return segment_ids, lengths
-
-
-def _ragged_mean(
-    values: Tensor,
-    *,
-    ptr: Tensor,
-    indices: Tensor,
-) -> tuple[Tensor, Tensor]:
-    """Mean-pool a ragged neuron axis while preserving leading batch axes."""
-    target_indices = indices.to(device=values.device, dtype=torch.long)
-    segment_ids, lengths = _ragged_segment_ids(
-        ptr,
-        device=values.device,
-        num_indices=int(indices.numel()),
-    )
-    selected = values.index_select(-2, target_indices)
-    num_segments = int(lengths.numel())
-    output_shape = (*values.shape[:-2], num_segments, int(values.shape[-1]))
-    pooled = values.new_zeros(output_shape)
-    scatter_index_shape = (1,) * len(values.shape[:-2]) + (
-        int(segment_ids.numel()),
-        1,
-    )
-    scatter_index = segment_ids.reshape(scatter_index_shape).expand_as(selected)
-    pooled.scatter_add_(-2, scatter_index, selected)
-    denom_shape = (1,) * len(values.shape[:-2]) + (num_segments, 1)
-    pooled = pooled / lengths.to(dtype=values.dtype).reshape(denom_shape)
-    return pooled, lengths
-
-
-class RoleConditionedEndpointDeepSets(nn.Module):
-    """Shared role-conditioned Deep Sets pooler for source/destination neurons."""
-
-    def __init__(self, hidden_channels: int) -> None:
-        super().__init__()
-        self.hidden_channels = _positive_integer("hidden_channels", hidden_channels)
-        self.role_embedding = nn.Embedding(2, self.hidden_channels)
-        self.phi = nn.Sequential(
-            nn.LayerNorm(2 * self.hidden_channels),
-            nn.Linear(2 * self.hidden_channels, self.hidden_channels),
-            nn.SiLU(),
-            nn.Linear(self.hidden_channels, self.hidden_channels),
-        )
-        self.rho = nn.Sequential(
-            nn.Linear(2 * self.hidden_channels + 1, self.hidden_channels),
-            nn.SiLU(),
-            nn.Linear(self.hidden_channels, self.hidden_channels),
-        )
-
-    def forward(
-        self,
-        hidden: Tensor,
-        *,
-        ptr: Tensor,
-        indices: Tensor,
-        role: int,
-    ) -> Tensor:
-        if role not in {SOURCE_ENDPOINT_ROLE, DESTINATION_ENDPOINT_ROLE}:
-            raise ValueError(f"Unsupported neuron endpoint role {role!r}.")
-        target_indices = indices.to(device=hidden.device, dtype=torch.long)
-        selected = hidden.index_select(-2, target_indices)
-        role_vector = self.role_embedding.weight[int(role)].to(dtype=hidden.dtype)
-        selected_role = role_vector.reshape(
-            (1,) * (selected.ndim - 1) + (self.hidden_channels,)
-        ).expand_as(selected)
-        transformed = self.phi(torch.cat((selected, selected_role), dim=-1))
-        pooled, lengths = _ragged_mean(transformed, ptr=ptr, indices=torch.arange(
-            int(transformed.shape[-2]), device=hidden.device, dtype=torch.long
-        ))
-        num_segments = int(lengths.numel())
-        role_shape = (1,) * len(hidden.shape[:-2]) + (1, self.hidden_channels)
-        pooled_role = role_vector.reshape(role_shape).expand(
-            *hidden.shape[:-2], num_segments, self.hidden_channels
-        )
-        count_shape = (1,) * len(hidden.shape[:-2]) + (num_segments, 1)
-        log_count = torch.log1p(lengths.to(dtype=hidden.dtype)).reshape(count_shape)
-        log_count = log_count.expand(*hidden.shape[:-2], num_segments, 1)
-        return self.rho(torch.cat((pooled, pooled_role, log_count), dim=-1))
-
-
-class FixedMeanEndpointPool(nn.Module):
-    """Ablation pooling endpoints by arithmetic mean, with nothing learned."""
-
-    def forward(
-        self,
-        hidden: Tensor,
-        *,
-        ptr: Tensor,
-        indices: Tensor,
-        role: int,
-    ) -> Tensor:
-        del role
-        pooled, _lengths = _ragged_mean(hidden, ptr=ptr, indices=indices)
-        return pooled
-
-
 class OrderedEndpointMLP(nn.Module):
-    """Reads an edge from its two endpoints in order, source then destination."""
+    """MLP that maps the concatenated source and destination states of an edge to one state."""
 
     def __init__(self, hidden_channels: int, *, dropout: float) -> None:
         super().__init__()
@@ -338,139 +170,99 @@ class OrderedEndpointMLP(nn.Module):
         return self.mlp(torch.cat((source, destination), dim=-1))
 
 
-class LegacyInteractionEndpointMLP(nn.Module):
-    """Ablation adding elementwise product and absolute difference to the readout."""
+def ordered_endpoint_states(
+    hidden: Tensor,
+    component_edge_index: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Return the source and destination node states of each component edge.
 
-    def __init__(self, hidden_channels: int, *, dropout: float) -> None:
-        super().__init__()
-        hidden_channels = _positive_integer("hidden_channels", hidden_channels)
-        self.mlp = nn.Sequential(
-            nn.LayerNorm(4 * hidden_channels),
-            nn.Linear(4 * hidden_channels, hidden_channels),
-            nn.SiLU(),
-            nn.Dropout(float(dropout)),
-            nn.Linear(hidden_channels, hidden_channels),
+    ``hidden`` has shape ``[..., component_nodes, hidden_channels]``, and
+    ``component_edge_index`` has shape ``[2, component_edges]``.
+    Both results have shape ``[..., component_edges, hidden_channels]``.
+    """
+    if hidden.ndim < 2:
+        raise ValueError(
+            "Component graph hidden states must have shape "
+            "[..., component_nodes, hidden_channels]."
         )
-
-    def forward(self, source: Tensor, destination: Tensor) -> Tensor:
-        return self.mlp(
-            torch.cat(
-                (
-                    source,
-                    destination,
-                    source * destination,
-                    (source - destination).abs(),
-                ),
-                dim=-1,
-            )
+    if component_edge_index.ndim != 2 or int(component_edge_index.shape[0]) != 2:
+        raise ValueError(
+            "component_edge_index must have shape [2, component_edges], got "
+            f"{tuple(component_edge_index.shape)}."
         )
+    indices = component_edge_index.to(device=hidden.device, dtype=torch.long)
+    return (
+        hidden.index_select(-2, indices[0]),
+        hidden.index_select(-2, indices[1]),
+    )
 
 
-class NeuronEndpointReadout(nn.Module):
-    """Map post-graph-learning neuron states to component-edge states."""
+class ComponentGraphEdgeReadout:
+    """Mixin that maps component graph node states to component edge scores."""
 
-    def __init__(
+    component_edge_readout: OrderedEndpointMLP
+    component_edge_pipeline: ComponentEdgePromptClassifier
+
+    def encode_component_node_states(
         self,
+        context_features: Tensor,
         *,
-        hidden_channels: int,
-        dropout: float,
-        endpoint_pooling: str = ENDPOINT_POOL_ROLE_CONDITIONED_DEEPSETS,
-        endpoint_combiner: str = ENDPOINT_COMBINE_ORDERED_MLP,
-    ) -> None:
-        super().__init__()
-        self.hidden_channels = _positive_integer("hidden_channels", hidden_channels)
-        self.endpoint_pooling = str(endpoint_pooling)
-        self.endpoint_combiner = str(endpoint_combiner)
-        if self.endpoint_pooling == ENDPOINT_POOL_ROLE_CONDITIONED_DEEPSETS:
-            self.pooler: nn.Module = RoleConditionedEndpointDeepSets(
-                self.hidden_channels
-            )
-        elif self.endpoint_pooling == ENDPOINT_POOL_FIXED_MEAN:
-            self.pooler = FixedMeanEndpointPool()
-        else:
-            raise ValueError(
-                f"endpoint_pooling must be one of {ENDPOINT_POOLING_CHOICES}, "
-                f"got {self.endpoint_pooling!r}."
-            )
-        if self.endpoint_combiner == ENDPOINT_COMBINE_ORDERED_MLP:
-            self.combiner: nn.Module = OrderedEndpointMLP(
-                self.hidden_channels,
-                dropout=dropout,
-            )
-        elif self.endpoint_combiner == ENDPOINT_COMBINE_LEGACY_INTERACTIONS:
-            self.combiner = LegacyInteractionEndpointMLP(
-                self.hidden_channels,
-                dropout=dropout,
-            )
-        else:
-            raise ValueError(
-                f"endpoint_combiner must be one of {ENDPOINT_COMBINER_CHOICES}, "
-                f"got {self.endpoint_combiner!r}."
-            )
+        message_edge_index: Tensor,
+        graph_connectivity: str | None = None,
+    ) -> tuple[Tensor, list[Tensor]]:
+        """Return node states of shape ``[C, N, H]`` for a batch of contexts, and auxiliary outputs."""
+        raise NotImplementedError
+
+    def read_component_edges(
+        self,
+        hidden: Tensor,
+        component_edge_index: Tensor,
+    ) -> Tensor:
+        """Compute one state per component edge from its source and destination node states."""
+        source, destination = ordered_endpoint_states(hidden, component_edge_index)
+        return self.component_edge_readout(source, destination)
 
     def forward(
         self,
-        hidden: Tensor,
+        node_features: Tensor,
+        message_edge_index: Tensor,
+        component_edge_index: Tensor,
+    ) -> tuple[Tensor, list[Tensor]]:
+        hidden, auxiliary_outputs = self._encode_graph_slice(
+            node_features,
+            message_edge_index,
+        )
+        component_edge_hidden = self.read_component_edges(hidden, component_edge_index)
+        return (
+            self.component_edge_pipeline.score_singleton_prompt(component_edge_hidden),
+            auxiliary_outputs,
+        )
+
+    def encode_component_prompt_pool_context_batch(
+        self,
+        context_features: Tensor,
         *,
-        source_ptr: Tensor,
-        source_indices: Tensor,
-        destination_ptr: Tensor,
-        destination_indices: Tensor,
-        validate_metadata: bool = True,
-    ) -> Tensor:
-        if hidden.ndim < 2 or int(hidden.shape[-1]) != self.hidden_channels:
-            raise ValueError(
-                "NeuronEndpointReadout expects hidden states with shape "
-                f"[..., neurons, {self.hidden_channels}], got {tuple(hidden.shape)}."
-            )
-        if int(source_ptr.numel()) != int(destination_ptr.numel()):
-            raise ValueError(
-                "Source and destination endpoint metadata must describe the same "
-                "number of component edges."
-            )
-        if validate_metadata:
-            _validate_ragged_endpoint_metadata(
-                hidden,
-                ptr=source_ptr,
-                indices=source_indices,
-                endpoint_name="source",
-            )
-            _validate_ragged_endpoint_metadata(
-                hidden,
-                ptr=destination_ptr,
-                indices=destination_indices,
-                endpoint_name="destination",
-            )
-        source = self.pooler(
-            hidden,
-            ptr=source_ptr,
-            indices=source_indices,
-            role=SOURCE_ENDPOINT_ROLE,
+        message_edge_index: Tensor,
+        component_edge_index: Tensor,
+        graph_connectivity: str | None = None,
+    ) -> tuple[Tensor, list[Tensor]]:
+        hidden, auxiliary_outputs = self.encode_component_node_states(
+            context_features,
+            message_edge_index=message_edge_index,
+            graph_connectivity=graph_connectivity,
         )
-        destination = self.pooler(
-            hidden,
-            ptr=destination_ptr,
-            indices=destination_indices,
-            role=DESTINATION_ENDPOINT_ROLE,
+        return self.read_component_edges(
+            hidden, component_edge_index
+        ), auxiliary_outputs
+
+    def forward_prompt_pool(
+        self,
+        prompt_pool: object,
+        *,
+        reduce: str = "mean",
+    ) -> tuple[Tensor, list[Tensor]]:
+        del prompt_pool, reduce
+        raise TypeError(
+            f"{type(self).__name__} does not support forward_prompt_pool. "
+            "Use FeatureAttentionComponentGraphClassifier."
         )
-        return self.combiner(source, destination)
-
-
-__all__ = [
-    "ComponentEdgePromptClassifier",
-    "DESTINATION_ENDPOINT_ROLE",
-    "ENDPOINT_COMBINE_LEGACY_INTERACTIONS",
-    "ENDPOINT_COMBINE_ORDERED_MLP",
-    "ENDPOINT_COMBINER_CHOICES",
-    "ENDPOINT_POOL_FIXED_MEAN",
-    "ENDPOINT_POOL_ROLE_CONDITIONED_DEEPSETS",
-    "ENDPOINT_POOLING_CHOICES",
-    "FixedMeanEndpointPool",
-    "IdentityComponentEdgeReadout",
-    "IndexedComponentEdgeReadout",
-    "LegacyInteractionEndpointMLP",
-    "NeuronEndpointReadout",
-    "OrderedEndpointMLP",
-    "RoleConditionedEndpointDeepSets",
-    "SOURCE_ENDPOINT_ROLE",
-]

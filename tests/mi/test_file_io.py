@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import hashlib
-from pathlib import Path
 import tempfile
+from pathlib import Path
 
 import pytest
+
 from mi.file_io import atomic_write_json, atomic_write_text, sha256_file
 
 
@@ -33,15 +34,7 @@ def test_atomic_write_json_uses_script_helper_byte_contract(tmp_path):
 
     atomic_write_json(path, {"z": 1, "a": [True, None]})
 
-    assert path.read_bytes() == (
-        b'{\n'
-        b'  "z": 1,\n'
-        b'  "a": [\n'
-        b"    true,\n"
-        b"    null\n"
-        b"  ]\n"
-        b"}"
-    )
+    assert path.read_bytes() == (b'{\n  "z": 1,\n  "a": [\n    true,\n    null\n  ]\n}')
 
 
 def test_atomic_write_text_removes_temp_file_when_write_fails(tmp_path, monkeypatch):
@@ -69,11 +62,11 @@ def test_atomic_write_text_removes_temp_file_when_write_fails(tmp_path, monkeypa
 
         def write(self, text: str) -> None:
             self._handle.write(text[:1])
-            raise OSError("simulated write failure")
+            raise OSError("Simulated write failure.")
 
     monkeypatch.setattr(tempfile, "NamedTemporaryFile", FailingTempFile)
 
-    with pytest.raises(OSError, match="simulated write failure"):
+    with pytest.raises(OSError, match="Simulated write failure"):
         atomic_write_text(destination, "replacement")
 
     assert destination.read_text(encoding="utf-8") == "original"

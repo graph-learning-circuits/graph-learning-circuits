@@ -1,12 +1,7 @@
 from __future__ import annotations
 
 import gc
-import inspect
-import json
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
 from dataclasses import replace
-from pathlib import Path
 from types import SimpleNamespace
 from weakref import ref as weakref_ref
 
@@ -15,47 +10,46 @@ import torch
 from torch import nn
 
 from mi.data.feature_bank import FeatureBankPool
-from mi.data.line_graph_feature_bank import DensePromptPool, RawPromptPool
+from mi.data.feature_bank_dataset import RawPromptPool
 from mi.graphs.edge_payload import EdgeShapeGroupPayload
-from mi.graphs.line_graph import DirectedLineGraph, build_directed_line_graph
+from mi.graphs.line_graph import build_directed_line_graph
 from mi.graphs.raw_graph_artifact import RawGraphArtifact, RawGraphEdgeRecord
-import mi.importance.learned.backends.dagformer_adapter as dagformer_adapter
-import mi.importance.learned.backends.feature_attention_adapter as feature_attention_adapter
-import mi.utils.memory_profile as memory_profile
-from mi.importance.learned.backends.feature_attention_adapter import (
-    FeatureAttentionConfig,
-    FeatureAttentionComponentGraphClassifier,
-    FeatureAttentionHeterographClassifier as _FeatureAttentionHeterographClassifier,
-    FeatureAttentionLineGraphClassifier as _FeatureAttentionLineGraphClassifier,
-    FeatureAttentionMixin,
-    _RAW_FEATURE_ROLE_IDS,
-    _ROLE_CLEAN,
-    _ROLE_CORRUPT,
-    _ROLE_GRAD,
-    _ROLE_WT_GRAD,
-    _ROLE_W_CLEAN,
-    _ROLE_W_CORRUPT,
-    _edge_operator_transports,
-    _module_tensor_device,
-)
+from mi.importance.learned.backends import dagformer_adapter, feature_attention_adapter
 from mi.importance.learned.backends.dagformer_adapter import (
+    ComponentGraphDAGformerClassifier,
     DAGformerConfig,
     DAGformerLineGraphClassifier,
 )
 from mi.importance.learned.backends.directed_graph_adapter import (
+    ComponentGraphDirGNNClassifier,
     DirGNNConfig,
     DirGNNLineGraphClassifier,
-    StructuralHeterographDirGNNClassifier,
+)
+from mi.importance.learned.backends.feature_attention_adapter import (
+    _RAW_FEATURE_ROLE_IDS,
+    _ROLE_CLEAN,
+    _ROLE_CORRUPT,
+    _ROLE_GRAD,
+    _ROLE_W_CLEAN,
+    _ROLE_W_CORRUPT,
+    _ROLE_WT_GRAD,
+    FeatureAttentionComponentGraphClassifier,
+    FeatureAttentionConfig,
+    FeatureAttentionMixin,
+    _edge_operator_transports,
+    _module_tensor_device,
+)
+from mi.importance.learned.backends.feature_attention_adapter import (
+    FeatureAttentionLineGraphClassifier as _FeatureAttentionLineGraphClassifier,
 )
 from mi.importance.learned.component_edge_pipeline import (
     ComponentEdgePromptClassifier,
     IdentityComponentEdgeReadout,
-    IndexedComponentEdgeReadout,
 )
 from mi.importance.learned.prompt_pooling import DeepSetsPool, PromptPoolDeepSetsReducer
 from mi.importance.modular_pipeline import (
     FEATURE_CREATION_RAW,
-    GRAPH_CONNECTIVITY_COMPLETE_DAG,
+    GRAPH_CONNECTIVITY_FULLY_CONNECTED,
     GRAPH_CONNECTIVITY_NO_EDGES,
     GRAPH_CONNECTIVITY_OBSERVED,
 )
@@ -65,26 +59,25 @@ _TEST_COMPONENT_NODE_INPUT_DIM = 3 * _TEST_ROLE_DIM
 _TEST_RAW_INPUT_DIM = 6 * _TEST_ROLE_DIM
 
 
-def test_feature_attention_config_uses_official_tabpfn_layer_recompute() -> None:
+def test_feature_attention_config_constructs_production_tabpfn() -> None:
     config = FeatureAttentionConfig(output_dim=8, num_layers=1, num_heads=2)
-    tabpfn_config = config.to_tabpfn_config()
+    aligner = feature_attention_adapter.TabPFNFeatureAligner(config=config)
 
-    assert tabpfn_config.input_dim == 8
-    assert tabpfn_config.num_layers == 1
-    assert tabpfn_config.resolved_num_heads == 2
-    assert tabpfn_config.features_per_group == 1
-    assert tabpfn_config.feature_positional_embedding == "subspace"
-    assert tabpfn_config.max_batch_size == 8
-    assert tabpfn_config.max_feature_axis_attention_score_elements == 1_250_000_000
-    assert tabpfn_config.recompute_layer is True
-    assert tabpfn_config.recompute_attn is False
-    assert tabpfn_config.train_upstream is True
-    assert tabpfn_config.train_output_residual is False
+    assert aligner.config is config
+    assert config.resolved_num_heads == 2
+    assert aligner.model.features_per_group == 1
+    assert aligner.model.feature_positional_embedding == "subspace"
+    assert aligner.model.random_embedding_seed == 42
+    assert aligner.model.recompute_layer is True
+    assert all(parameter.requires_grad for parameter in aligner.model.parameters())
 
 
-def test_feature_attention_config_rejects_disabled_positional_embeddings() -> None:
-    with pytest.raises(ValueError, match="must be enabled"):
-        FeatureAttentionConfig(output_dim=8, feature_positional_embedding=None)
+@pytest.mark.parametrize("embedding", [None, "learned"])
+def test_feature_attention_config_rejects_unsupported_positional_embeddings(
+    embedding,
+) -> None:
+    with pytest.raises(ValueError, match="not supported.*subspace"):
+        FeatureAttentionConfig(output_dim=8, feature_positional_embedding=embedding)
 
 
 def test_feature_attention_config_requires_one_scalar_per_tabpfn_feature() -> None:
@@ -94,7 +87,9 @@ def test_feature_attention_config_requires_one_scalar_per_tabpfn_feature() -> No
 
 def test_feature_attention_config_rejects_nonpositive_attention_score_budget() -> None:
     with pytest.raises(ValueError, match="max_feature_axis_attention_score_elements"):
-        FeatureAttentionConfig(output_dim=8, max_feature_axis_attention_score_elements=0)
+        FeatureAttentionConfig(
+            output_dim=8, max_feature_axis_attention_score_elements=0
+        )
 
 
 def test_module_tensor_device_uses_fallback_for_non_module_aligner() -> None:
@@ -336,16 +331,11 @@ def _shared_source_payload(*, disagree: bool = False) -> EdgeShapeGroupPayload:
 
 def _shared_source_raw_prompt_pool(*, disagree: bool = False) -> RawPromptPool:
     raw_graph = _shared_source_raw_graph()
-    line_graph = DirectedLineGraph(
-        edge_index=torch.empty((2, 0), dtype=torch.long),
-        pivot_node_index=torch.empty((0,), dtype=torch.long),
-        num_nodes=2,
-    )
     payload = _shared_source_payload(disagree=disagree)
     return RawPromptPool(
         pool=FeatureBankPool.TRAIN_SUPPORT,
         raw_graph=raw_graph,
-        line_graph=line_graph,
+        graph_connectivity=GRAPH_CONNECTIVITY_OBSERVED,
         node_labels=raw_graph.ground_truth_mask,
         group_payloads=(payload,),
         position_mask=payload.position_mask,
@@ -404,16 +394,10 @@ def _chain_raw_prompt_pool_with_no_edge_line_graph() -> RawPromptPool:
         dest_grad=torch.tensor([[[[11.0, 12.0]], [[17.0, 18.0]]]]),
         position_mask=position_mask,
     )
-    stale_line_graph = DirectedLineGraph(
-        edge_index=torch.empty((2, 0), dtype=torch.long),
-        pivot_node_index=torch.empty((0,), dtype=torch.long),
-        num_nodes=2,
-        graph_connectivity=GRAPH_CONNECTIVITY_NO_EDGES,
-    )
     return RawPromptPool(
         pool=FeatureBankPool.TRAIN_SUPPORT,
         raw_graph=raw_graph,
-        line_graph=stale_line_graph,
+        graph_connectivity=GRAPH_CONNECTIVITY_NO_EDGES,
         node_labels=raw_graph.ground_truth_mask,
         group_payloads=(payload,),
         position_mask=position_mask,
@@ -424,15 +408,10 @@ def _chain_raw_prompt_pool_with_no_edge_line_graph() -> RawPromptPool:
 
 def _multi_edge_raw_prompt_pool() -> RawPromptPool:
     raw_graph = _multi_edge_raw_graph()
-    line_graph = DirectedLineGraph(
-        edge_index=torch.empty((2, 0), dtype=torch.long),
-        pivot_node_index=torch.empty((0,), dtype=torch.long),
-        num_nodes=2,
-    )
     return RawPromptPool(
         pool=FeatureBankPool.TRAIN_SUPPORT,
         raw_graph=raw_graph,
-        line_graph=line_graph,
+        graph_connectivity=GRAPH_CONNECTIVITY_OBSERVED,
         node_labels=raw_graph.ground_truth_mask,
         group_payloads=(_multi_edge_payload(),),
         position_mask=torch.tensor([[True, False]], dtype=torch.bool),
@@ -488,11 +467,6 @@ def _two_group_raw_prompt_pool() -> RawPromptPool:
         num_nodes=4,
         num_edges=2,
     )
-    line_graph = DirectedLineGraph(
-        edge_index=torch.empty((2, 0), dtype=torch.long),
-        pivot_node_index=torch.empty((0,), dtype=torch.long),
-        num_nodes=2,
-    )
     position_mask = torch.tensor([[True, False]], dtype=torch.bool)
     group_small = EdgeShapeGroupPayload(
         group_index=0,
@@ -523,7 +497,7 @@ def _two_group_raw_prompt_pool() -> RawPromptPool:
     return RawPromptPool(
         pool=FeatureBankPool.TRAIN_SUPPORT,
         raw_graph=raw_graph,
-        line_graph=line_graph,
+        graph_connectivity=GRAPH_CONNECTIVITY_OBSERVED,
         node_labels=raw_graph.ground_truth_mask,
         group_payloads=(group_small, group_wide),
         position_mask=position_mask,
@@ -558,7 +532,7 @@ class _CaptureContextAligner(nn.Module):
     ) -> None:
         super().__init__()
         self.config = SimpleNamespace(
-            input_dim=int(output_dim),
+            output_dim=int(output_dim),
             max_batch_size=max_batch_size,
             max_feature_axis_attention_score_elements=(
                 int(max_feature_axis_attention_score_elements)
@@ -574,9 +548,14 @@ class _CaptureContextAligner(nn.Module):
         *,
         dtype: torch.dtype,
     ) -> torch.Tensor:
-        return (feature_ids + self.embedding_offset).to(dtype=dtype).unsqueeze(-1).expand(
-            *feature_ids.shape,
-            int(self.config.input_dim),
+        return (
+            (feature_ids + self.embedding_offset)
+            .to(dtype=dtype)
+            .unsqueeze(-1)
+            .expand(
+                *feature_ids.shape,
+                int(self.config.output_dim),
+            )
         )
 
     def align_context_feature_tensor(
@@ -586,9 +565,7 @@ class _CaptureContextAligner(nn.Module):
         position_mask: torch.Tensor,
         feature_embeddings: torch.Tensor | None = None,
         feature_embedding_chunker=None,
-        feature_embedding_requires_grad: bool = False,
     ) -> torch.Tensor:
-        del feature_embedding_requires_grad
         if feature_embeddings is None and feature_embedding_chunker is not None:
             object_indices = torch.arange(
                 int(features.shape[2]),
@@ -607,17 +584,19 @@ class _CaptureContextAligner(nn.Module):
                 "features": features.detach().clone(),
                 "position_mask": position_mask.detach().clone(),
                 "feature_embeddings": (
-                    None if feature_embeddings is None else feature_embeddings.detach().clone()
+                    None
+                    if feature_embeddings is None
+                    else feature_embeddings.detach().clone()
                 ),
             }
         )
         output = torch.zeros(
             *features.shape[:-1],
-            int(self.config.input_dim),
+            int(self.config.output_dim),
             dtype=features.dtype,
             device=features.device,
         )
-        keep = min(int(features.shape[-1]), int(self.config.input_dim))
+        keep = min(int(features.shape[-1]), int(self.config.output_dim))
         output[..., :keep] = features[..., :keep]
         return output
 
@@ -627,12 +606,11 @@ class _CaptureLineGraphLearner(nn.Module):
         super().__init__()
         del config
         self.input_dim = int(input_dim)
-        self.last_pool: DensePromptPool | None = None
-        self.last_reduce: str | None = None
         self.last_context_features: torch.Tensor | None = None
         self.last_edge_index: torch.Tensor | None = None
         self.context_batches: list[torch.Tensor] = []
         self.context_batch_sizes: list[int] = []
+        self.last_chunk_graph_connectivity: str | None = None
         self.model = nn.Linear(1, 1)
         self.output_head = nn.Identity()
         self._reducer = _identity_reducer(int(input_dim))
@@ -643,17 +621,16 @@ class _CaptureLineGraphLearner(nn.Module):
     def prompt_pool_device(self) -> torch.device:
         return next(self.model.parameters()).device
 
-    def prompt_pool_must_preserve_full_context_batch(self) -> bool:
-        return False
-
     def prompt_pool_context_chunk_size(
         self,
         *,
         num_contexts: int,
         num_nodes: int,
         edge_index: torch.Tensor,
+        graph_connectivity: str | None = None,
     ) -> int:
         del num_nodes, edge_index
+        self.last_chunk_graph_connectivity = graph_connectivity
         return max(1, int(num_contexts))
 
     def encode_prompt_pool_context_batch(
@@ -675,28 +652,27 @@ class _CaptureLineGraphLearner(nn.Module):
     def score_prompt_pool_hidden(self, pooled_hidden: torch.Tensor) -> torch.Tensor:
         return self.output_head(pooled_hidden)
 
-    def forward_prompt_pool(
-        self,
-        prompt_pool: DensePromptPool,
-        *,
-        reduce: str = "mean",
-    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        self.last_pool = prompt_pool
-        self.last_reduce = reduce
-        return torch.zeros((prompt_pool.dense_features.shape[2], 1)), []
-
 
 class _CaptureComponentGraphLearner(nn.Module):
-    def __init__(self, *, input_dim: int) -> None:
+    def __init__(
+        self, *, input_dim: int, edge_skip_dim: int = _TEST_RAW_INPUT_DIM
+    ) -> None:
         super().__init__()
         self.input_dim = int(input_dim)
+        self.edge_skip_dim = int(edge_skip_dim)
         self.model_anchor = nn.Linear(1, 1)
         self.output_head = nn.Identity()
-        self._reducer = _identity_reducer(self.input_dim)
+        self.component_edge_pipeline = ComponentEdgePromptClassifier(
+            hidden_channels=self.input_dim,
+            edge_skip_channels=self.edge_skip_dim,
+            out_channels=1,
+        )
+        self._reducer = _identity_reducer(self.input_dim + self.edge_skip_dim)
         self.context_batch_sizes: list[int] = []
         self.last_node_features: torch.Tensor | None = None
         self.last_message_edge_index: torch.Tensor | None = None
         self.last_component_edge_index: torch.Tensor | None = None
+        self.last_graph_connectivity: str | None = None
 
     def prompt_pool_reducer(self) -> PromptPoolDeepSetsReducer:
         return self._reducer
@@ -710,8 +686,9 @@ class _CaptureComponentGraphLearner(nn.Module):
         num_contexts: int,
         num_nodes: int,
         edge_index: torch.Tensor,
+        graph_connectivity: str | None = None,
     ) -> int:
-        del num_nodes, edge_index
+        del num_nodes, edge_index, graph_connectivity
         return max(1, int(num_contexts))
 
     def encode_component_prompt_pool_context_batch(
@@ -720,11 +697,13 @@ class _CaptureComponentGraphLearner(nn.Module):
         *,
         message_edge_index: torch.Tensor,
         component_edge_index: torch.Tensor,
+        graph_connectivity: str | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         self.context_batch_sizes.append(int(node_features.shape[0]))
         self.last_node_features = node_features.detach().clone()
         self.last_message_edge_index = message_edge_index.detach().clone()
         self.last_component_edge_index = component_edge_index.detach().clone()
+        self.last_graph_connectivity = graph_connectivity
         endpoints = component_edge_index.to(
             device=node_features.device,
             dtype=torch.long,
@@ -774,28 +753,27 @@ class _StreamingLineGraphLearner(_CaptureLineGraphLearner):
         num_contexts: int,
         num_nodes: int,
         edge_index: torch.Tensor,
+        graph_connectivity: str | None = None,
     ) -> int:
         del num_contexts, num_nodes, edge_index
+        self.last_chunk_graph_connectivity = graph_connectivity
         return 1
 
 
 class _FullContextLineGraphLearner(_CaptureLineGraphLearner):
     def __init__(self, *, input_dim: int, config: object | None = None) -> None:
         super().__init__(input_dim=input_dim, config=config)
-        self.config = DAGformerConfig(dropout=0.1, use_edge_loss=False)
+        self.config = DAGformerConfig(dropout=0.1)
 
 
-class _FactorizedTopologyCaptureLineGraphLearner(_CaptureLineGraphLearner):
-    _factorized_prompt_pool_kwargs = (
-        DAGformerLineGraphClassifier._factorized_prompt_pool_kwargs
-    )
+class _TopologyCaptureLineGraphLearner(_CaptureLineGraphLearner):
     prompt_pool_topology_kwargs = (
         DAGformerLineGraphClassifier.prompt_pool_topology_kwargs
     )
 
     def __init__(self, *, input_dim: int, config: object | None = None) -> None:
         super().__init__(input_dim=input_dim, config=config)
-        self.config = SimpleNamespace(attention_backend="factorized")
+        self.config = DAGformerConfig(dropout=0.0, use_bn=False)
         self.last_topology_kwargs: dict[str, object] | None = None
 
     def encode_prompt_pool_context_batch(
@@ -804,151 +782,14 @@ class _FactorizedTopologyCaptureLineGraphLearner(_CaptureLineGraphLearner):
         edge_index: torch.Tensor,
         *,
         graph_connectivity: str,
-        topological_order: torch.Tensor | None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         self.last_topology_kwargs = {
             "graph_connectivity": graph_connectivity,
-            "topological_order": topological_order,
         }
         return super().encode_prompt_pool_context_batch(
             context_features,
             edge_index,
         )
-
-
-class _CaptureHeterographLearner(nn.Module):
-    def __init__(
-        self,
-        *,
-        input_dim: int,
-        config: object | None = None,
-        use_node_type_embedding: bool = False,
-    ) -> None:
-        super().__init__()
-        self.use_node_type_embedding = bool(use_node_type_embedding)
-        self.last_call: dict[str, object] | None = None
-        self.context_batch_sizes: list[int] = []
-        self.model_anchor = nn.Linear(1, 1)
-        self.output_head = nn.Identity()
-        reducer = _identity_reducer(int(input_dim))
-        self._reducer = reducer
-        self.backbone = SimpleNamespace(
-            model=self.model_anchor,
-        )
-
-    def prompt_pool_context_chunk_size(
-        self,
-        *,
-        num_contexts: int,
-        structural_graph: object,
-    ) -> int:
-        del structural_graph
-        return max(1, int(num_contexts))
-
-    def prompt_pool_reducer(self) -> PromptPoolDeepSetsReducer:
-        return self._reducer
-
-    def prompt_pool_device(self) -> torch.device:
-        return next(self.model_anchor.parameters()).device
-
-    def prompt_pool_must_preserve_full_context_batch(self) -> bool:
-        return False
-
-    def encode_structural_prompt_pool_context_batch(
-        self,
-        structural_graph: object,
-        node_features: torch.Tensor,
-        edge_features: torch.Tensor,
-    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        self.context_batch_sizes.append(int(node_features.shape[0]))
-        self.last_call = {
-            "structural_graph": structural_graph,
-            "node_features": node_features.detach().clone(),
-            "edge_features": edge_features.detach().clone(),
-            "position_mask": torch.ones(
-                (int(node_features.shape[0]), 1),
-                dtype=torch.bool,
-                device=node_features.device,
-            ),
-            "reduce": "streamed",
-        }
-        return edge_features, []
-
-    def score_prompt_pool_hidden(
-        self,
-        pooled_hidden: torch.Tensor,
-    ) -> torch.Tensor:
-        return self.output_head(pooled_hidden)
-
-    def forward_structural_heterograph_prompt_features(
-        self,
-        *,
-        structural_graph: object,
-        node_features: torch.Tensor,
-        edge_features: torch.Tensor,
-        position_mask: torch.Tensor,
-        reduce: str = "mean",
-    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        self.last_call = {
-            "structural_graph": structural_graph,
-            "node_features": node_features.detach().clone(),
-            "edge_features": edge_features.detach().clone(),
-            "position_mask": position_mask.detach().clone(),
-            "reduce": reduce,
-        }
-        return torch.zeros((edge_features.shape[2], 1)), []
-
-
-class _ContractHeterographLearner(_CaptureHeterographLearner):
-    def __init__(
-        self,
-        *,
-        input_dim: int,
-        config: object | None = None,
-        use_node_type_embedding: bool = False,
-    ) -> None:
-        super().__init__(
-            input_dim=input_dim,
-            config=config,
-            use_node_type_embedding=use_node_type_embedding,
-        )
-        del self.output_head
-        self.events: list[str] = []
-        self.component_edge_pipeline = ComponentEdgePromptClassifier(
-            hidden_channels=int(input_dim),
-            out_channels=1,
-        )
-        self.component_edge_readout = IndexedComponentEdgeReadout(int(input_dim))
-
-    def prompt_pool_reducer(self) -> PromptPoolDeepSetsReducer:
-        return self.component_edge_pipeline.prompt_pool_reducer()
-
-    def encode_structural_prompt_pool_context_batch(
-        self,
-        structural_graph: object,
-        node_features: torch.Tensor,
-        edge_features: torch.Tensor,
-    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        self.events.append("graph_learning")
-        super().encode_structural_prompt_pool_context_batch(
-            structural_graph,
-            node_features,
-            edge_features,
-        )
-        hidden = edge_features.new_zeros(
-            int(edge_features.shape[0]),
-            int(structural_graph.num_nodes),
-            int(edge_features.shape[-1]),
-        )
-        hidden[:, structural_graph.original_node_indices] = node_features
-        hidden[:, structural_graph.edge_node_indices] = edge_features
-        return self.component_edge_readout(
-            hidden,
-            component_edge_indices=structural_graph.edge_node_indices,
-        ), []
-
-    def score_prompt_pool_hidden(self, pooled_hidden: torch.Tensor) -> torch.Tensor:
-        return self.component_edge_pipeline.score(pooled_hidden)
 
 
 def _identity_deepsets_pool(feature_dim: int) -> DeepSetsPool:
@@ -968,107 +809,6 @@ def _identity_reducer(feature_dim: int) -> PromptPoolDeepSetsReducer:
     )
 
 
-class _StreamingHeterographLearner(nn.Module):
-    def __init__(
-        self,
-        *,
-        input_dim: int,
-        config: object | None = None,
-        use_node_type_embedding: bool = False,
-    ) -> None:
-        super().__init__()
-        del config
-        self.use_node_type_embedding = bool(use_node_type_embedding)
-        self.input_dim = int(input_dim)
-        self.output_head = nn.Identity()
-        self.model_anchor = nn.Linear(1, 1)
-        reducer = _identity_reducer(int(input_dim))
-        self._reducer = reducer
-        self.backbone = SimpleNamespace(
-            model=self.model_anchor,
-        )
-        self.context_batch_sizes: list[int] = []
-
-    def prompt_pool_context_chunk_size(
-        self,
-        *,
-        num_contexts: int,
-        structural_graph: object,
-    ) -> int:
-        del num_contexts, structural_graph
-        return 1
-
-    def prompt_pool_reducer(self) -> PromptPoolDeepSetsReducer:
-        return self._reducer
-
-    def prompt_pool_device(self) -> torch.device:
-        return next(self.model_anchor.parameters()).device
-
-    def prompt_pool_must_preserve_full_context_batch(self) -> bool:
-        return False
-
-    def encode_structural_prompt_pool_context_batch(
-        self,
-        structural_graph: object,
-        node_features: torch.Tensor,
-        edge_features: torch.Tensor,
-    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        self.context_batch_sizes.append(int(node_features.shape[0]))
-        return edge_features, []
-
-    def score_prompt_pool_hidden(
-        self,
-        pooled_hidden: torch.Tensor,
-    ) -> torch.Tensor:
-        return self.output_head(pooled_hidden)
-
-    def forward_structural_heterograph_prompt_features(
-        self,
-        *,
-        structural_graph: object,
-        node_features: torch.Tensor,
-        edge_features: torch.Tensor,
-        position_mask: torch.Tensor,
-        reduce: str = "mean",
-    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        batch_size, num_positions = map(int, position_mask.shape)
-        hidden = torch.zeros(
-            batch_size,
-            num_positions,
-            int(structural_graph.num_nodes),
-            int(node_features.shape[-1]),
-            dtype=node_features.dtype,
-            device=node_features.device,
-        )
-        hidden[:, :, structural_graph.original_node_indices.to(device=hidden.device)] = node_features
-        hidden[:, :, structural_graph.edge_node_indices.to(device=hidden.device)] = edge_features
-        pooled = self.prompt_pool_reducer().pool_graph_slice_states(
-            hidden,
-            position_mask=position_mask,
-            reduce=reduce,
-        )
-        return pooled.index_select(
-            0,
-            structural_graph.edge_node_indices.to(device=pooled.device),
-        ), []
-
-
-class _FullContextHeterographLearner(_CaptureHeterographLearner):
-    def __init__(
-        self,
-        *,
-        input_dim: int,
-        config: object | None = None,
-        use_node_type_embedding: bool = False,
-    ) -> None:
-        super().__init__(
-            input_dim=input_dim,
-            config=config,
-            use_node_type_embedding=use_node_type_embedding,
-        )
-        self.backbone.config = DAGformerConfig(dropout=0.1, use_edge_loss=False)
-
-
 class _GradientContextAligner(nn.Module):
     def __init__(
         self,
@@ -1080,7 +820,7 @@ class _GradientContextAligner(nn.Module):
     ) -> None:
         super().__init__()
         self.config = SimpleNamespace(
-            input_dim=int(output_dim),
+            output_dim=int(output_dim),
             max_batch_size=max_batch_size,
             max_feature_axis_attention_score_elements=(
                 int(max_feature_axis_attention_score_elements)
@@ -1095,9 +835,13 @@ class _GradientContextAligner(nn.Module):
         *,
         dtype: torch.dtype,
     ) -> torch.Tensor:
-        return feature_ids.to(dtype=dtype).unsqueeze(-1).expand(
-            *feature_ids.shape,
-            int(self.config.input_dim),
+        return (
+            feature_ids.to(dtype=dtype)
+            .unsqueeze(-1)
+            .expand(
+                *feature_ids.shape,
+                int(self.config.output_dim),
+            )
         )
 
     def align_context_feature_tensor(
@@ -1107,9 +851,8 @@ class _GradientContextAligner(nn.Module):
         position_mask: torch.Tensor,
         feature_embeddings: torch.Tensor | None = None,
         feature_embedding_chunker=None,
-        feature_embedding_requires_grad: bool = False,
     ) -> torch.Tensor:
-        del position_mask, feature_embedding_requires_grad
+        del position_mask
         if feature_embeddings is None and feature_embedding_chunker is not None:
             object_indices = torch.arange(
                 int(features.shape[2]),
@@ -1125,41 +868,14 @@ class _GradientContextAligner(nn.Module):
             )
         output = features.sum(dim=-1, keepdim=True).expand(
             *features.shape[:-1],
-            int(self.config.input_dim),
+            int(self.config.output_dim),
         )
         output = output * self.scale
         if feature_embeddings is not None:
-            output = output + 0.01 * feature_embeddings.mean(dim=-2).unsqueeze(0).unsqueeze(0)
+            output = output + 0.01 * feature_embeddings.mean(dim=-2).unsqueeze(
+                0
+            ).unsqueeze(0)
         return output
-
-
-class _GradientHeterographLearner(_CaptureHeterographLearner):
-    def encode_structural_prompt_pool_context_batch(
-        self,
-        structural_graph: object,
-        node_features: torch.Tensor,
-        edge_features: torch.Tensor,
-    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        self.context_batch_sizes.append(int(node_features.shape[0]))
-        node_summary = node_features.mean(dim=1, keepdim=True)
-        edge_hidden = edge_features + node_summary
-        return edge_hidden, []
-
-
-class _FullContextGradientHeterographLearner(_GradientHeterographLearner):
-    def __init__(
-        self,
-        *,
-        input_dim: int,
-        config: object | None = None,
-        use_node_type_embedding: bool = False,
-    ) -> None:
-        super().__init__(
-            input_dim=input_dim,
-            config=config,
-            use_node_type_embedding=use_node_type_embedding,
-        )
-        self.backbone.config = DAGformerConfig(dropout=0.1, use_edge_loss=False)
 
 
 def _graph_learner_input_dim(
@@ -1193,26 +909,9 @@ def FeatureAttentionLineGraphClassifier(
     return _FeatureAttentionLineGraphClassifier(**params)
 
 
-def FeatureAttentionHeterographClassifier(
-    **kwargs: object,
-) -> _FeatureAttentionHeterographClassifier:
-    params = dict(kwargs)
-    if "graph_learner" not in params:
-        learner_cls = dagformer_adapter.StructuralHeterographDAGformerClassifier
-        params["graph_learner"] = learner_cls(
-            input_dim=_graph_learner_input_dim(
-                input_dim=int(params["input_dim"]),
-                aligner_config=params.get("aligner_config"),
-                slot_role_ids=feature_attention_adapter._heterograph_slot_role_ids(
-                    str(params["feature_creation"])
-                ),
-            ),
-            use_node_type_embedding=False,
-        )
-    return _FeatureAttentionHeterographClassifier(**params)
-
-
-def _patch_classifier_dependencies(monkeypatch: pytest.MonkeyPatch, *, output_dim: int) -> list[_CaptureContextAligner]:
+def _patch_classifier_dependencies(
+    monkeypatch: pytest.MonkeyPatch, *, output_dim: int
+) -> list[_CaptureContextAligner]:
     aligners: list[_CaptureContextAligner] = []
 
     def _make_capture_aligner(config: FeatureAttentionConfig) -> _CaptureContextAligner:
@@ -1228,16 +927,13 @@ def _patch_classifier_dependencies(monkeypatch: pytest.MonkeyPatch, *, output_di
         aligners.append(aligner)
         return aligner
 
-    monkeypatch.setattr(feature_attention_adapter, "_make_aligner", _make_capture_aligner)
+    monkeypatch.setattr(
+        feature_attention_adapter, "_make_aligner", _make_capture_aligner
+    )
     monkeypatch.setattr(
         dagformer_adapter,
         "DAGformerLineGraphClassifier",
         _CaptureLineGraphLearner,
-    )
-    monkeypatch.setattr(
-        dagformer_adapter,
-        "StructuralHeterographDAGformerClassifier",
-        _CaptureHeterographLearner,
     )
     return aligners
 
@@ -1261,7 +957,7 @@ def test_feature_attention_component_graph_preserves_readout_inventory_and_contr
         input_dim=_TEST_COMPONENT_NODE_INPUT_DIM,
     )
     model = FeatureAttentionComponentGraphClassifier(
-        input_dim=_TEST_COMPONENT_NODE_INPUT_DIM,
+        input_dim=_TEST_RAW_INPUT_DIM,
         feature_creation=FEATURE_CREATION_RAW,
         graph_learner=graph_learner,
         aligner_config=FeatureAttentionConfig(
@@ -1294,12 +990,121 @@ def test_feature_attention_component_graph_preserves_readout_inventory_and_contr
     )
     assert tuple(logits.shape) == (
         prompt_pool.raw_graph.num_edges,
-        _TEST_COMPONENT_NODE_INPUT_DIM,
+        _TEST_COMPONENT_NODE_INPUT_DIM + _TEST_RAW_INPUT_DIM,
     )
     assert auxiliary_outputs == []
 
 
-def test_feature_attention_component_graph_excludes_rich_edge_operator_values(
+def _dirgnn_component_learner(input_dim: int) -> ComponentGraphDirGNNClassifier:
+    return ComponentGraphDirGNNClassifier(
+        input_dim=input_dim,
+        config=DirGNNConfig(hidden_channels=8, num_layers=2, dropout=0.0),
+        edge_skip_channels=_TEST_RAW_INPUT_DIM,
+    )
+
+
+def _dagformer_component_learner(input_dim: int) -> ComponentGraphDAGformerClassifier:
+    return ComponentGraphDAGformerClassifier(
+        input_dim=input_dim,
+        config=DAGformerConfig(
+            hidden_channels=8,
+            out_channels=1,
+            num_layers=1,
+            num_heads=2,
+            dropout=0.0,
+            use_bn=False,
+        ),
+        edge_skip_channels=_TEST_RAW_INPUT_DIM,
+    )
+
+
+_COMPONENT_LEARNER_BUILDERS = {
+    "dirgnn": _dirgnn_component_learner,
+    "dagformer": _dagformer_component_learner,
+}
+
+
+def _component_graph_model(
+    graph_learner: nn.Module,
+) -> FeatureAttentionComponentGraphClassifier:
+    return FeatureAttentionComponentGraphClassifier(
+        input_dim=_TEST_RAW_INPUT_DIM,
+        feature_creation=FEATURE_CREATION_RAW,
+        graph_learner=graph_learner,
+        aligner_config=FeatureAttentionConfig(
+            output_dim=_TEST_ROLE_DIM,
+            max_batch_size=1,
+        ),
+    )
+
+
+def test_feature_attention_component_graph_builds_full_bidirected_message_topology(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_classifier_dependencies(monkeypatch, output_dim=_TEST_ROLE_DIM)
+    prompt_pool = replace(
+        _multi_edge_raw_prompt_pool(),
+        graph_connectivity=GRAPH_CONNECTIVITY_FULLY_CONNECTED,
+    )
+    graph_learner = _CaptureComponentGraphLearner(
+        input_dim=_TEST_COMPONENT_NODE_INPUT_DIM,
+    )
+
+    _component_graph_model(graph_learner).forward_prompt_pool(
+        prompt_pool,
+        reduce="mean",
+    )
+
+    assert graph_learner.last_graph_connectivity == GRAPH_CONNECTIVITY_FULLY_CONNECTED
+    # Four component nodes give all 12 ordered pairs of distinct nodes.
+    assert graph_learner.last_message_edge_index is not None
+    assert tuple(graph_learner.last_message_edge_index.shape) == (2, 12)
+    assert {
+        tuple(edge) for edge in graph_learner.last_message_edge_index.t().tolist()
+    } == {
+        (source, target)
+        for source in range(4)
+        for target in range(4)
+        if source != target
+    }
+    # Readout still reads the original circuit edges.
+    assert graph_learner.last_component_edge_index is not None
+    assert torch.equal(
+        graph_learner.last_component_edge_index,
+        prompt_pool.raw_graph.edge_index,
+    )
+
+
+def test_feature_attention_line_graph_forwards_full_connectivity_to_chunk_planner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_classifier_dependencies(monkeypatch, output_dim=_TEST_ROLE_DIM)
+    prompt_pool = replace(
+        _multi_edge_raw_prompt_pool(),
+        graph_connectivity=GRAPH_CONNECTIVITY_FULLY_CONNECTED,
+    )
+    graph_learner = _CaptureLineGraphLearner(input_dim=_TEST_RAW_INPUT_DIM)
+    model = FeatureAttentionLineGraphClassifier(
+        input_dim=_TEST_RAW_INPUT_DIM,
+        feature_creation=FEATURE_CREATION_RAW,
+        graph_learner=graph_learner,
+        aligner_config=FeatureAttentionConfig(
+            output_dim=_TEST_ROLE_DIM,
+            max_batch_size=1,
+        ),
+    )
+
+    model.forward_prompt_pool(prompt_pool, reduce="mean")
+
+    assert (
+        graph_learner.last_chunk_graph_connectivity
+        == GRAPH_CONNECTIVITY_FULLY_CONNECTED
+    )
+    assert graph_learner.last_edge_index is not None
+    assert graph_learner.last_edge_index.tolist() == [[0, 1], [1, 0]]
+
+
+def test_feature_attention_component_graph_uses_rich_edge_operator_values_in_late_skip(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _patch_classifier_dependencies(monkeypatch, output_dim=_TEST_ROLE_DIM)
@@ -1308,7 +1113,7 @@ def test_feature_attention_component_graph_excludes_rich_edge_operator_values(
         input_dim=_TEST_COMPONENT_NODE_INPUT_DIM,
     )
     model = FeatureAttentionComponentGraphClassifier(
-        input_dim=_TEST_COMPONENT_NODE_INPUT_DIM,
+        input_dim=_TEST_RAW_INPUT_DIM,
         feature_creation=FEATURE_CREATION_RAW,
         graph_learner=graph_learner,
         aligner_config=FeatureAttentionConfig(
@@ -1336,7 +1141,7 @@ def test_feature_attention_component_graph_excludes_rich_edge_operator_values(
         reference_logits, _ = model.forward_prompt_pool(prompt_pool)
         changed_logits, _ = model.forward_prompt_pool(changed_pool)
 
-    assert torch.equal(changed_logits, reference_logits)
+    assert not torch.equal(changed_logits, reference_logits)
 
 
 _EXPECTED_COMPONENT_EDGE_PIPELINE_EVENTS = (
@@ -1351,7 +1156,7 @@ _EXPECTED_COMPONENT_EDGE_PIPELINE_EVENTS = (
 
 
 def _register_component_edge_pipeline_hooks(
-    learner: _ContractLineGraphLearner | _ContractHeterographLearner,
+    learner: _ContractLineGraphLearner,
 ) -> list[torch.utils.hooks.RemovableHandle]:
     pipeline = learner.component_edge_pipeline
     stages = (
@@ -1400,51 +1205,20 @@ def test_feature_attention_line_wrapper_uses_one_ordered_shared_pipeline(
     assert auxiliary_outputs == []
 
 
-def test_feature_attention_heterograph_wrapper_uses_one_ordered_shared_pipeline(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _patch_classifier_dependencies(monkeypatch, output_dim=4)
-    monkeypatch.setattr(
-        dagformer_adapter,
-        "StructuralHeterographDAGformerClassifier",
-        _ContractHeterographLearner,
-    )
-    model = FeatureAttentionHeterographClassifier(
-        input_dim=_TEST_RAW_INPUT_DIM,
-        feature_creation=FEATURE_CREATION_RAW,
-        aligner_config=FeatureAttentionConfig(output_dim=4, max_batch_size=1),
-    ).eval()
-    handles = _register_component_edge_pipeline_hooks(model.graph_learner)
-
-    logits, auxiliary_outputs = model.forward_prompt_pool(
-        _multi_edge_raw_prompt_pool(),
-        reduce="mean",
-    )
-    for handle in handles:
-        handle.remove()
-
-    assert tuple(model.graph_learner.events) == (
-        _EXPECTED_COMPONENT_EDGE_PIPELINE_EVENTS
-    )
-    assert tuple(logits.shape) == (2, 1)
-    assert auxiliary_outputs == []
-
-
-def test_line_feature_attention_forwards_factorized_complete_topology(
+def test_line_feature_attention_forwards_observed_dagformer_topology(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _patch_classifier_dependencies(monkeypatch, output_dim=_TEST_ROLE_DIM)
     base_pool = _multi_edge_raw_prompt_pool()
-    implicit_complete_line_graph = build_directed_line_graph(
+    observed_line_graph = build_directed_line_graph(
         base_pool.raw_graph,
-        graph_connectivity=GRAPH_CONNECTIVITY_COMPLETE_DAG,
-        materialize_complete_dag=False,
+        graph_connectivity=GRAPH_CONNECTIVITY_OBSERVED,
     )
     prompt_pool = replace(
         base_pool,
-        line_graph=implicit_complete_line_graph,
+        graph_connectivity=GRAPH_CONNECTIVITY_OBSERVED,
     )
-    graph_learner = _FactorizedTopologyCaptureLineGraphLearner(
+    graph_learner = _TopologyCaptureLineGraphLearner(
         input_dim=_TEST_RAW_INPUT_DIM,
     )
     model = _FeatureAttentionLineGraphClassifier(
@@ -1460,16 +1234,11 @@ def test_line_feature_attention_forwards_factorized_complete_topology(
     model.forward_prompt_pool(prompt_pool, reduce="mean")
 
     assert graph_learner.last_edge_index is not None
-    assert graph_learner.last_edge_index.numel() == 0
+    assert torch.equal(graph_learner.last_edge_index, observed_line_graph.edge_index)
     assert graph_learner.last_topology_kwargs is not None
-    assert (
-        graph_learner.last_topology_kwargs["graph_connectivity"]
-        == GRAPH_CONNECTIVITY_COMPLETE_DAG
-    )
-    assert torch.equal(
-        graph_learner.last_topology_kwargs["topological_order"],
-        implicit_complete_line_graph.topological_order,
-    )
+    assert graph_learner.last_topology_kwargs == {
+        "graph_connectivity": GRAPH_CONNECTIVITY_OBSERVED,
+    }
 
 
 @pytest.mark.gpu
@@ -1515,12 +1284,13 @@ def test_token_position_context_coefficients_materialize_on_compute_device() -> 
 def _raw_cuda_training_case(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    representation: str,
     graph_connectivity: str,
 ) -> SimpleNamespace:
     aligners: list[_GradientContextAligner] = []
 
-    def _make_gradient_aligner(config: FeatureAttentionConfig) -> _GradientContextAligner:
+    def _make_gradient_aligner(
+        config: FeatureAttentionConfig,
+    ) -> _GradientContextAligner:
         aligner = _GradientContextAligner(
             output_dim=_TEST_ROLE_DIM,
             max_batch_size=config.max_batch_size,
@@ -1546,84 +1316,39 @@ def _raw_cuda_training_case(
     )
     prompt_pool = replace(
         base_pool,
-        line_graph=build_directed_line_graph(
-            base_pool.raw_graph,
-            graph_connectivity=graph_connectivity,
-        ),
+        graph_connectivity=graph_connectivity,
         group_payloads=(payload,),
     )
-    if representation == "line":
-        graph_learner = DirGNNLineGraphClassifier(
-            input_dim=_TEST_RAW_INPUT_DIM,
-            config=DirGNNConfig(
-                hidden_channels=4,
-                out_channels=1,
-                num_layers=1,
-                dropout=0.0,
-                max_context_edges_per_batch=0,
-            ),
-        )
-        graph_input_devices: list[torch.device] = []
-        original_encode = graph_learner.encode_prompt_pool_context_batch
+    graph_learner = DirGNNLineGraphClassifier(
+        input_dim=_TEST_RAW_INPUT_DIM,
+        config=DirGNNConfig(
+            hidden_channels=4,
+            out_channels=1,
+            num_layers=1,
+            dropout=0.0,
+            max_context_edges_per_batch=0,
+        ),
+    )
+    graph_input_devices: list[torch.device] = []
+    original_encode = graph_learner.encode_prompt_pool_context_batch
 
-        def _capture_line_graph_inputs(
-            context_features: torch.Tensor,
-            edge_index: torch.Tensor,
-        ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-            graph_input_devices.append(context_features.device)
-            return original_encode(context_features, edge_index)
+    def _capture_line_graph_inputs(
+        context_features: torch.Tensor,
+        edge_index: torch.Tensor,
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        graph_input_devices.append(context_features.device)
+        return original_encode(context_features, edge_index)
 
-        graph_learner.encode_prompt_pool_context_batch = _capture_line_graph_inputs
-        model = _FeatureAttentionLineGraphClassifier(
-            input_dim=_TEST_RAW_INPUT_DIM,
-            feature_creation=FEATURE_CREATION_RAW,
-            graph_learner=graph_learner,
-            aligner_config=FeatureAttentionConfig(
-                output_dim=_TEST_ROLE_DIM,
-                max_batch_size=1,
-            ),
-        )
-    else:
-        graph_learner = StructuralHeterographDirGNNClassifier(
-            input_dim=_TEST_RAW_INPUT_DIM,
-            config=DirGNNConfig(
-                hidden_channels=4,
-                out_channels=1,
-                num_layers=1,
-                dropout=0.0,
-                max_context_edges_per_batch=0,
-            ),
-            use_node_type_embedding=False,
-        )
-        graph_input_devices = []
-        original_encode = graph_learner.encode_structural_prompt_pool_context_batch
-
-        def _capture_heterograph_inputs(
-            structural_graph: object,
-            node_features: torch.Tensor,
-            edge_features: torch.Tensor,
-        ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-            graph_input_devices.extend(
-                (node_features.device, edge_features.device)
-            )
-            return original_encode(
-                structural_graph,
-                node_features,
-                edge_features,
-            )
-
-        graph_learner.encode_structural_prompt_pool_context_batch = (
-            _capture_heterograph_inputs
-        )
-        model = _FeatureAttentionHeterographClassifier(
-            input_dim=_TEST_RAW_INPUT_DIM,
-            feature_creation=FEATURE_CREATION_RAW,
-            graph_learner=graph_learner,
-            aligner_config=FeatureAttentionConfig(
-                output_dim=_TEST_ROLE_DIM,
-                max_batch_size=1,
-            ),
-        )
+    graph_learner.encode_prompt_pool_context_batch = _capture_line_graph_inputs
+    model = _FeatureAttentionLineGraphClassifier(
+        input_dim=_TEST_RAW_INPUT_DIM,
+        feature_creation=FEATURE_CREATION_RAW,
+        graph_learner=graph_learner,
+        aligner_config=FeatureAttentionConfig(
+            output_dim=_TEST_ROLE_DIM,
+            max_batch_size=1,
+        ),
+    )
 
     return SimpleNamespace(
         aligners=aligners,
@@ -1634,41 +1359,18 @@ def _raw_cuda_training_case(
     )
 
 
-def _configure_profile_jsonl(
-    monkeypatch: pytest.MonkeyPatch,
-    profile_path: Path,
-) -> None:
-    for variable in (
-        "MI_MEMORY_PROFILE",
-        "MI_PROFILE",
-        "MI_PROFILE_PATH",
-        "MI_PROFILE_MAX_DEPTH",
-        "MI_PROFILE_MAX_TENSOR_ITEMS",
-        "MI_PROFILE_STAGE_INTERVAL_S",
-        "MI_PROFILE_SAMPLE_INTERVAL_S",
-        "MI_PROFILE_INTERVAL_S",
-    ):
-        monkeypatch.delenv(variable, raising=False)
-    monkeypatch.setenv("MI_PROFILE_EVENTS", "1")
-    monkeypatch.setenv("MI_PROFILE_JSONL", str(profile_path))
-    monkeypatch.setenv("MI_PROFILE_STDOUT", "0")
-
-
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("representation", ("line", "heterograph"))
 @pytest.mark.parametrize(
     "graph_connectivity",
     (GRAPH_CONNECTIVITY_OBSERVED, GRAPH_CONNECTIVITY_NO_EDGES),
 )
 def test_raw_feature_attention_streams_cpu_payload_into_cuda_training(
     monkeypatch: pytest.MonkeyPatch,
-    representation: str,
     graph_connectivity: str,
 ) -> None:
     case = _raw_cuda_training_case(
         monkeypatch,
-        representation=representation,
         graph_connectivity=graph_connectivity,
     )
     aligners = case.aligners
@@ -1723,10 +1425,6 @@ def test_raw_feature_attention_streams_cpu_payload_into_cuda_training(
         "source_corrupt",
         "dest_grad",
     ]
-    if representation == "heterograph":
-        differentiable_payload_roles.extend(
-            ("source_grad", "dest_clean", "dest_corrupt")
-        )
     for attr in differentiable_payload_roles:
         gradient = getattr(payload, attr).grad
         assert gradient is not None
@@ -1738,29 +1436,19 @@ def test_raw_feature_attention_streams_cpu_payload_into_cuda_training(
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("representation", ("line", "heterograph"))
-def test_raw_feature_attention_cuda_profile_jsonl_forward_backward(
+def test_raw_feature_attention_cuda_forward_backward(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    representation: str,
 ) -> None:
-    profile_path = tmp_path / f"raw_{representation}_cuda_profile.jsonl"
-    _configure_profile_jsonl(monkeypatch, profile_path)
     with torch.random.fork_rng(devices=[]):
         torch.default_generator.manual_seed(0)
         case = _raw_cuda_training_case(
             monkeypatch,
-            representation=representation,
             graph_connectivity=GRAPH_CONNECTIVITY_OBSERVED,
         )
     model = case.model
     payload = case.payload
     prompt_pool = case.prompt_pool
     required_payload_roles = ["source_clean", "source_corrupt", "dest_grad"]
-    if representation == "heterograph":
-        required_payload_roles.extend(
-            ("source_grad", "dest_clean", "dest_corrupt")
-        )
 
     first_logits, first_edge_losses = model.forward_prompt_pool(
         prompt_pool,
@@ -1791,12 +1479,12 @@ def test_raw_feature_attention_cuda_profile_jsonl_forward_backward(
     }
     cuda_validation_boundaries = {
         "component-node duplicate-observation validation",
-        "feature_attention tabpfn canonical raw edges role=w_clean finite raw-feature validation",
-        "feature_attention tabpfn canonical raw edges role=w_corrupt finite raw-feature validation",
-        "feature_attention tabpfn canonical raw edges role=wt_grad finite raw-feature validation",
-        "feature_attention tabpfn canonical raw nodes role=clean finite raw-feature validation",
-        "feature_attention tabpfn canonical raw nodes role=corrupt finite raw-feature validation",
-        "feature_attention tabpfn canonical raw nodes role=gradient finite raw-feature validation",
+        "feature_attention tabpfn raw edges role=w_clean finite raw-feature validation",
+        "feature_attention tabpfn raw edges role=w_corrupt finite raw-feature validation",
+        "feature_attention tabpfn raw edges role=wt_grad finite raw-feature validation",
+        "feature_attention tabpfn raw nodes role=clean finite raw-feature validation",
+        "feature_attention tabpfn raw nodes role=corrupt finite raw-feature validation",
+        "feature_attention tabpfn raw nodes role=gradient finite raw-feature validation",
     }
     approved_validation_boundaries = (
         structural_validation_boundaries | cuda_validation_boundaries
@@ -1811,7 +1499,7 @@ def test_raw_feature_attention_cuda_profile_jsonl_forward_backward(
     ) -> None:
         if boundary not in approved_validation_boundaries:
             raise AssertionError(
-                f"unapproved CUDA host-scalar validation boundary: {boundary}"
+                f"unapproved CUDA host scalar validation boundary: {boundary}"
             )
         validation_checks.append((boundary, condition))
         with monkeypatch.context() as scalar_read:
@@ -1821,12 +1509,16 @@ def test_raw_feature_attention_cuda_profile_jsonl_forward_backward(
 
     def _reject_cuda_item(values: torch.Tensor, *args: object, **kwargs: object):
         if values.device.type == "cuda":
-            raise AssertionError("second raw CUDA forward read a device scalar on the host")
+            raise AssertionError(
+                "second raw CUDA forward read a device scalar on the host"
+            )
         return original_item(values, *args, **kwargs)
 
     def _reject_cuda_tolist(values: torch.Tensor, *args: object, **kwargs: object):
         if values.device.type == "cuda":
-            raise AssertionError("second raw CUDA forward copied a device tensor to a host list")
+            raise AssertionError(
+                "second raw CUDA forward copied a device tensor to a host list"
+            )
         return original_tolist(values, *args, **kwargs)
 
     def _reject_cuda_cpu(values: torch.Tensor, *args: object, **kwargs: object):
@@ -1836,19 +1528,27 @@ def test_raw_feature_attention_cuda_profile_jsonl_forward_backward(
 
     def _reject_cuda_numpy(values: torch.Tensor, *args: object, **kwargs: object):
         if values.device.type == "cuda":
-            raise AssertionError("second raw CUDA forward converted device data to NumPy")
+            raise AssertionError(
+                "second raw CUDA forward converted device data to NumPy"
+            )
         return original_numpy(values, *args, **kwargs)
 
     def _reject_cuda_to(values: torch.Tensor, *args: object, **kwargs: object):
         requested_device = kwargs.get("device")
-        if requested_device is None and args and isinstance(args[0], (str, torch.device)):
+        if (
+            requested_device is None
+            and args
+            and isinstance(args[0], (str, torch.device))
+        ):
             requested_device = args[0]
         if (
             values.device.type == "cuda"
             and requested_device is not None
             and torch.device(requested_device).type == "cpu"
         ):
-            raise AssertionError("second raw CUDA forward transferred device data to the host")
+            raise AssertionError(
+                "second raw CUDA forward transferred device data to the host"
+            )
         return original_to(values, *args, **kwargs)
 
     with monkeypatch.context() as guard:
@@ -1862,7 +1562,7 @@ def test_raw_feature_attention_cuda_profile_jsonl_forward_backward(
         guard.setattr(torch.Tensor, "cpu", _reject_cuda_cpu)
         guard.setattr(torch.Tensor, "numpy", _reject_cuda_numpy)
         guard.setattr(torch.Tensor, "to", _reject_cuda_to)
-        with pytest.raises(AssertionError, match="unapproved CUDA host-scalar"):
+        with pytest.raises(AssertionError, match="unapproved CUDA host scalar"):
             feature_attention_adapter._checked_host_scalar_condition(
                 torch.tensor(True, device="cuda"),
                 message="must remain blocked",
@@ -1910,12 +1610,10 @@ def test_raw_feature_attention_cuda_profile_jsonl_forward_backward(
         for boundary in observed_compute_boundaries
     )
     assert all(
-        condition.device.type == "cuda"
-        for condition in compute_validation_checks
+        condition.device.type == "cuda" for condition in compute_validation_checks
     )
     assert all(
-        condition.device.type == "cuda"
-        or boundary in structural_validation_boundaries
+        condition.device.type == "cuda" or boundary in structural_validation_boundaries
         for boundary, condition in validation_checks
     )
     assert torch.isfinite(second_logits).all()
@@ -1929,113 +1627,21 @@ def test_raw_feature_attention_cuda_profile_jsonl_forward_backward(
         "aligner scale": case.aligners[0].scale.grad,
         "feature-role embeddings": model.feature_role_embeddings.weight.grad,
         "DirGNN input projection": model.graph_learner.input_projection.weight.grad,
-        "component-edge classifier": model.graph_learner.output_head.weight.grad,
+        "component-edge classifier": model.graph_learner.component_edge_pipeline.classifier.weight.grad,
     }
     for label, gradient in parameter_gradients.items():
         assert gradient is not None, label
         assert torch.isfinite(gradient).all(), label
         assert float(gradient.abs().sum().item()) > 0.0, label
 
-    events = [
-        json.loads(line)
-        for line in profile_path.read_text(encoding="utf-8").splitlines()
-    ]
-    factor_starts = [
-        event
-        for event in events
-        if event.get("tag") == "feature_attention operator factor staging"
-        and event.get("phase") == "start"
-    ]
-    factor_ends = [
-        event
-        for event in events
-        if event.get("tag") == "feature_attention operator factor staging"
-        and event.get("phase") == "end"
-    ]
-    edge_count = int(payload.edge_indices.numel())
-    assert edge_count == 2
-    max_batch_sizes = {
-        int(aligner.config.max_batch_size) for aligner in case.aligners
-    }
-    assert max_batch_sizes == {1}
-    max_batch_size = next(iter(max_batch_sizes))
-    expected_chunk_count = (edge_count + max_batch_size - 1) // max_batch_size
-    expected_stage_count = 2 * expected_chunk_count
-    assert len(factor_starts) == expected_stage_count
-    miss_starts = factor_starts[:expected_chunk_count]
-    hit_starts = factor_starts[expected_chunk_count:]
-    assert all(not event["fields"]["cache_hit"] for event in miss_starts)
-    assert all(event["fields"]["cache_hit"] for event in hit_starts)
-    factor_contract_fields = (
-        "edge_count",
-        "source_device",
-        "source_dtypes",
-        "target_device",
-        "target_dtype",
-        "source_bytes",
-        "factor_bytes",
-    )
-    for miss_event, hit_event in zip(miss_starts, hit_starts, strict=True):
-        assert {
-            field: miss_event["fields"][field]
-            for field in factor_contract_fields
-        } == {
-            field: hit_event["fields"][field]
-            for field in factor_contract_fields
-        }
-        assert miss_event["fields"]["staged_bytes"] > 0
-        assert hit_event["fields"]["staged_bytes"] == 0
-        assert hit_event["fields"]["transfer_bytes"] == 0
-    assert len(factor_ends) == expected_stage_count
-    assert [event["profile_id"] for event in factor_ends] == [
-        event["profile_id"] for event in factor_starts
-    ]
 
-    expected_operations = {
-        "feature_attention operator layout preparation": (
-            "permute, reshape, contiguous input and transpose materialization"
-        ),
-        "feature_attention operator algebra": "batched matrix multiplication",
-        "feature_attention operator output layout": (
-            "reshape and permute graph-facing outputs"
-        ),
-    }
-    for tag, operation in expected_operations.items():
-        starts = [
-            event
-            for event in events
-            if event.get("tag") == tag and event.get("phase") == "start"
-        ]
-        ends = [
-            event
-            for event in events
-            if event.get("tag") == tag and event.get("phase") == "end"
-        ]
-        assert len(starts) == len(ends) == expected_stage_count
-        assert [event["profile_id"] for event in ends] == [
-            event["profile_id"] for event in starts
-        ]
-        for event in (*starts, *ends):
-            assert event["fields"]["operation"] == operation
-            assert event["fields"]["compute_device"] == "cuda:0"
-            assert event["fields"]["payload_storage_device"] == "cpu"
-            assert event["fields"]["factor_device"] == "cuda:0"
-
-
-def test_feature_attention_wrappers_require_explicit_graph_learner(
+def test_feature_attention_line_wrapper_requires_explicit_graph_learner(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _patch_classifier_dependencies(monkeypatch, output_dim=4)
 
     with pytest.raises(ValueError, match="explicit graph_learner"):
         _FeatureAttentionLineGraphClassifier(
-            input_dim=_TEST_RAW_INPUT_DIM,
-            feature_creation=FEATURE_CREATION_RAW,
-            graph_learner=None,
-            aligner_config=FeatureAttentionConfig(output_dim=4, max_batch_size=1),
-        )
-    with pytest.raises(ValueError, match="explicit graph_learner"):
-        _FeatureAttentionHeterographClassifier(
             input_dim=_TEST_RAW_INPUT_DIM,
             feature_creation=FEATURE_CREATION_RAW,
             graph_learner=None,
@@ -2176,7 +1782,9 @@ def test_operator_transport_promotes_mixed_payload_dtypes() -> None:
     assert w_corrupt.dtype == torch.float64
     assert wt_grad.dtype == torch.float64
     torch.testing.assert_close(w_clean, clean @ write @ read)
-    torch.testing.assert_close(w_corrupt, corrupt.to(dtype=torch.float64) @ write @ read)
+    torch.testing.assert_close(
+        w_corrupt, corrupt.to(dtype=torch.float64) @ write @ read
+    )
     torch.testing.assert_close(
         wt_grad,
         grad.to(dtype=torch.float64) @ read.T @ write.T,
@@ -2224,16 +1832,9 @@ def test_operator_transport_passes_contiguous_native_bmm_operands(monkeypatch) -
     torch.testing.assert_close(wt_grad, grad @ read.T @ write.T)
 
 
-def test_raw_operator_factor_cache_reuses_invalidates_and_profiles(
+def test_raw_operator_factor_cache_reuses_and_invalidates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    events: list[dict[str, object]] = []
-    monkeypatch.setenv("MI_PROFILE_EVENTS", "1")
-    monkeypatch.setenv("MI_PROFILE_STDOUT", "0")
-    monkeypatch.setattr(
-        "mi.utils.memory_profile._write_profile_payload",
-        lambda payload: events.append(dict(payload)),
-    )
     probe = _Probe()
     prompt_pool = _multi_edge_raw_prompt_pool()
     raw_graph = prompt_pool.raw_graph
@@ -2275,75 +1876,13 @@ def test_raw_operator_factor_cache_reuses_invalidates_and_profiles(
     assert third_factors.source_signature != second_factors.source_signature
     assert not torch.equal(third[0].values, second[0].values)
 
-    factor_starts = [
-        event
-        for event in events
-        if event.get("tag") == "feature_attention operator factor staging"
-        and event.get("phase") == "start"
-    ]
-    algebra_starts = [
-        event
-        for event in events
-        if event.get("tag") == "feature_attention operator algebra"
-        and event.get("phase") == "start"
-    ]
-    layout_starts = [
-        event
-        for event in events
-        if event.get("tag") == "feature_attention operator layout preparation"
-        and event.get("phase") == "start"
-    ]
-    output_layout_starts = [
-        event
-        for event in events
-        if event.get("tag") == "feature_attention operator output layout"
-        and event.get("phase") == "start"
-    ]
-    assert [event["fields"]["cache_hit"] for event in factor_starts] == [
-        False,
-        True,
-        False,
-    ]
-    assert len(algebra_starts) == 3
-    assert len(layout_starts) == 3
-    assert len(output_layout_starts) == 3
-    assert all(
-        event["fields"]["operation"] == "batched matrix multiplication"
-        for event in algebra_starts
-    )
-    assert all(
-        event["fields"]["operation"]
-        == "permute, reshape, contiguous input and transpose materialization"
-        for event in layout_starts
-    )
-    assert all(
-        event["fields"]["operation"] == "reshape and permute graph-facing outputs"
-        for event in output_layout_starts
-    )
-    for event in factor_starts:
-        fields = event["fields"]
-        assert fields["source_device"] == "cpu"
-        assert fields["target_device"] == "cpu"
-        assert fields["factor_bytes"] > 0
-        assert fields["source_bytes"] > 0
-        assert fields["transfer_bytes"] == 0
-    assert factor_starts[0]["fields"]["staged_bytes"] > 0
-    assert factor_starts[1]["fields"]["staged_bytes"] == 0
-
     probe.clear_raw_operator_factor_cache(prompt_pool)
     assert probe._raw_operator_factor_cache == {}
 
 
-def test_eval_operator_factor_cache_defaults_to_reuse_and_can_stream(
+def test_eval_operator_factor_cache_reuses_training_values(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    events: list[dict[str, object]] = []
-    monkeypatch.setenv("MI_PROFILE_EVENTS", "1")
-    monkeypatch.setenv("MI_PROFILE_STDOUT", "0")
-    monkeypatch.setattr(
-        "mi.utils.memory_profile._write_profile_payload",
-        lambda payload: events.append(dict(payload)),
-    )
     _patch_classifier_dependencies(monkeypatch, output_dim=_TEST_ROLE_DIM)
     model = FeatureAttentionLineGraphClassifier(
         input_dim=_TEST_RAW_INPUT_DIM,
@@ -2371,10 +1910,9 @@ def test_eval_operator_factor_cache_defaults_to_reuse_and_can_stream(
         operator_cache_owner=prompt_pool,
     )
     assert model._raw_operator_factor_cache
-
-    model.configure_eval_raw_operator_factor_cache(enabled=True)
+    model.clear_raw_operator_factor_cache()
     assert model._raw_operator_factor_cache == {}
-    configured_cached_specs = model._edge_operator_group_role_features(
+    rebuilt_specs = model._edge_operator_group_role_features(
         prompt_pool.raw_graph,
         payload,
         position_mask=payload.position_mask,
@@ -2382,100 +1920,11 @@ def test_eval_operator_factor_cache_defaults_to_reuse_and_can_stream(
         operator_cache_owner=prompt_pool,
     )
     assert model._raw_operator_factor_cache
-
-    model.configure_eval_raw_operator_factor_cache(enabled=False)
-    assert model._raw_operator_factor_cache == {}
-    first_streamed_specs = model._edge_operator_group_role_features(
-        prompt_pool.raw_graph,
-        payload,
-        position_mask=payload.position_mask,
-        device=torch.device("cpu"),
-        operator_cache_owner=prompt_pool,
-    )
-    assert model._raw_operator_factor_cache == {}
-    second_streamed_specs = model._edge_operator_group_role_features(
-        prompt_pool.raw_graph,
-        payload,
-        position_mask=payload.position_mask,
-        device=torch.device("cpu"),
-        operator_cache_owner=prompt_pool,
-    )
-    assert model._raw_operator_factor_cache == {}
-
-    for (
-        training_spec,
-        cached_spec,
-        configured_cached,
-        first_streamed,
-        second_streamed,
-    ) in zip(
-        training_specs,
-        cached_eval_specs,
-        configured_cached_specs,
-        first_streamed_specs,
-        second_streamed_specs,
-        strict=True,
+    for training, cached, rebuilt in zip(
+        training_specs, cached_eval_specs, rebuilt_specs, strict=True
     ):
-        torch.testing.assert_close(cached_spec.values, training_spec.values)
-        torch.testing.assert_close(configured_cached.values, training_spec.values)
-        torch.testing.assert_close(first_streamed.values, training_spec.values)
-        torch.testing.assert_close(second_streamed.values, training_spec.values)
-
-    factor_starts = [
-        event
-        for event in events
-        if event.get("tag") == "feature_attention operator factor staging"
-        and event.get("phase") == "start"
-    ]
-    assert [event["fields"]["cache_hit"] for event in factor_starts] == [
-        False,
-        True,
-        False,
-        False,
-        False,
-    ]
-
-    with pytest.raises(TypeError, match="must be boolean"):
-        model.configure_eval_raw_operator_factor_cache(enabled=1)
-
-
-def test_feature_attention_model_delegates_evaluation_observation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class _ObservationAligner(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.enabled = False
-
-        def configure_eval_feature_attention_observation(
-            self,
-            *,
-            enabled: bool,
-        ) -> None:
-            self.enabled = enabled
-
-        def eval_feature_attention_observation(self) -> dict[str, int]:
-            assert self.enabled
-            return {
-                "realized_chunk_count": 0,
-                "realized_item_count": 0,
-                "realized_bytes": 0,
-            }
-
-    _patch_classifier_dependencies(monkeypatch, output_dim=_TEST_ROLE_DIM)
-    model = FeatureAttentionLineGraphClassifier(
-        input_dim=_TEST_RAW_INPUT_DIM,
-        feature_creation=FEATURE_CREATION_RAW,
-    )
-    model.aligner = _ObservationAligner()
-
-    model.configure_eval_feature_attention_observation(enabled=True)
-
-    assert model.eval_feature_attention_observation() == {
-        "realized_chunk_count": 0,
-        "realized_item_count": 0,
-        "realized_bytes": 0,
-    }
+        torch.testing.assert_close(cached.values, training.values)
+        torch.testing.assert_close(rebuilt.values, training.values)
 
 
 @pytest.mark.gpu
@@ -2483,9 +1932,8 @@ def test_feature_attention_model_delegates_evaluation_observation(
     torch.cuda.device_count() < 2,
     reason="requires at least two CUDA devices",
 )
-def test_raw_operator_factor_staging_profiles_two_cuda_devices(
+def test_raw_operator_factor_staging_between_cuda_devices(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
 ) -> None:
     source_device = torch.device("cuda:0")
     target_device = torch.device("cuda:1")
@@ -2504,85 +1952,7 @@ def test_raw_operator_factor_staging_profiles_two_cuda_devices(
     prompt_pool = replace(base_pool, raw_graph=raw_graph)
     payload = prompt_pool.group_payloads[0]
     assert payload.dest_grad.device.type == "cpu"
-    profile_path = tmp_path / "two_cuda_operator_staging.jsonl"
-    _configure_profile_jsonl(monkeypatch, profile_path)
 
-    active_factor_staging_syncs: list[list[frozenset[torch.device]]] = []
-    successful_factor_staging_syncs: list[
-        tuple[frozenset[torch.device], ...]
-    ] = []
-    active_measurement_syncs: list[set[torch.device]] = []
-    original_synchronize = memory_profile.torch.cuda.synchronize
-    original_synchronize_devices = memory_profile.synchronize_cuda_devices
-    original_profiled_stage = feature_attention_adapter.profiled_stage
-
-    @contextmanager
-    def _capture_profiled_stage(
-        tag: str,
-        *items: object,
-        fields: Mapping[str, object] | None = None,
-    ) -> Iterator[None]:
-        boundary_syncs = (
-            []
-            if tag == "feature_attention operator factor staging"
-            else None
-        )
-        if boundary_syncs is not None:
-            active_factor_staging_syncs.append(boundary_syncs)
-        try:
-            with original_profiled_stage(tag, *items, fields=fields):
-                yield
-        finally:
-            if boundary_syncs is not None:
-                assert active_factor_staging_syncs.pop() is boundary_syncs
-                successful_factor_staging_syncs.append(
-                    tuple(boundary_syncs)
-                )
-
-    def _capture_synchronize_devices(*items: object) -> None:
-        caller = inspect.currentframe()
-        caller = None if caller is None else caller.f_back
-        is_stage_measurement = (
-            bool(active_factor_staging_syncs)
-            and caller is not None
-            and caller.f_code is original_profiled_stage.__wrapped__.__code__
-        )
-        if not is_stage_measurement:
-            original_synchronize_devices(*items)
-            return
-        successful_devices: set[torch.device] = set()
-        active_measurement_syncs.append(successful_devices)
-        try:
-            original_synchronize_devices(*items)
-        finally:
-            assert active_measurement_syncs.pop() is successful_devices
-            active_factor_staging_syncs[-1].append(
-                frozenset(successful_devices)
-            )
-
-    def _capture_synchronize(device: object | None = None) -> None:
-        resolved = torch.device("cuda" if device is None else device)
-        if resolved.index is None:
-            resolved = torch.device(f"cuda:{torch.cuda.current_device()}")
-        original_synchronize(device)
-        if active_measurement_syncs:
-            active_measurement_syncs[-1].add(resolved)
-
-    monkeypatch.setattr(
-        feature_attention_adapter,
-        "profiled_stage",
-        _capture_profiled_stage,
-    )
-    monkeypatch.setattr(
-        memory_profile,
-        "synchronize_cuda_devices",
-        _capture_synchronize_devices,
-    )
-    monkeypatch.setattr(
-        memory_profile.torch.cuda,
-        "synchronize",
-        _capture_synchronize,
-    )
     probe = _Probe()
     position_mask = payload.position_mask.to(target_device)
     probe._edge_operator_group_role_features(
@@ -2606,54 +1976,6 @@ def test_raw_operator_factor_staging_profiles_two_cuda_devices(
     assert first_factors.source_device == source_device
     assert first_factors.write.device == target_device
     assert first_factors.read.device == target_device
-    events = [
-        json.loads(line)
-        for line in profile_path.read_text(encoding="utf-8").splitlines()
-    ]
-    factor_starts = [
-        event
-        for event in events
-        if event.get("tag") == "feature_attention operator factor staging"
-        and event.get("phase") == "start"
-    ]
-    assert [event["fields"]["cache_hit"] for event in factor_starts] == [
-        False,
-        True,
-    ]
-    assert all(
-        event["fields"]["source_device"] == "cuda:0"
-        and event["fields"]["target_device"] == "cuda:1"
-        for event in factor_starts
-    )
-    assert factor_starts[0]["fields"]["transfer_bytes"] > 0
-    assert factor_starts[0]["fields"]["staged_bytes"] > 0
-    assert factor_starts[1]["fields"]["transfer_bytes"] == 0
-    assert factor_starts[1]["fields"]["staged_bytes"] == 0
-    for event in factor_starts:
-        telemetry_keys = set(event["cuda"])
-        assert any(key.startswith("cuda:0/") for key in telemetry_keys)
-        assert any(key.startswith("cuda:1/") for key in telemetry_keys)
-    assert len(successful_factor_staging_syncs) == 2
-    assert all(
-        len(boundary_syncs) == 2
-        and all(
-            {source_device, target_device}.issubset(devices)
-            for devices in boundary_syncs
-        )
-        for boundary_syncs in successful_factor_staging_syncs
-    )
-
-
-def test_operator_factor_profile_items_include_both_cuda_devices() -> None:
-    source_device = torch.device("cuda:1")
-    target_device = torch.device("cuda:3")
-    items = feature_attention_adapter._operator_factor_profile_items(
-        torch.zeros(1),
-        source_device=source_device,
-        target_device=target_device,
-    )
-
-    assert items[-2:] == (source_device, target_device)
 
 
 def test_checked_host_scalar_condition_rejects_false_without_device_assert(
@@ -2838,16 +2160,14 @@ def test_encoded_object_indices_fail_safely_before_index_copy(
         )
 
 
-def test_production_feature_attention_source_contains_no_device_assertion() -> None:
-    assert "_assert_async" not in inspect.getsource(feature_attention_adapter)
-
-
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(
     "boundary",
     [
-        pytest.param("raw payload position-mask validation", id="raw-payload-position-mask"),
+        pytest.param(
+            "raw payload position-mask validation", id="raw-payload-position-mask"
+        ),
         pytest.param(
             "component-node duplicate-observation validation",
             id="duplicate-observation",
@@ -2866,7 +2186,9 @@ def test_cuda_validation_false_predicates_fail_safely_without_device_assert(
         guard.setattr(
             torch,
             "_assert_async",
-            lambda *_args, **_kwargs: pytest.fail("device assertion must not be called"),
+            lambda *_args, **_kwargs: pytest.fail(
+                "device assertion must not be called"
+            ),
             raising=False,
         )
         with pytest.raises(ValueError, match=boundary):
@@ -3004,7 +2326,7 @@ def test_raw_operator_factor_cache_keys_dtype_and_rejects_spoofed_ownership() ->
     assert all(spec.values.dtype == torch.float64 for spec in double_specs)
 
     spoofed_payload = replace(payload, edge_indices=payload.edge_indices.clone())
-    with pytest.raises(ValueError, match="not owned by the prompt-pool group"):
+    with pytest.raises(ValueError, match="exactly one contiguous slice"):
         probe._edge_operator_group_role_features(
             raw_graph,
             spoofed_payload,
@@ -3116,8 +2438,7 @@ def test_component_node_collection_repeated_cuda_uses_bounded_validation_scalar(
     ]
     assert duplicate_observation_checks
     assert all(
-        condition.device.type == "cuda"
-        for condition in duplicate_observation_checks
+        condition.device.type == "cuda" for condition in duplicate_observation_checks
     )
     structural_index_boundaries = {
         "Grouped raw chunk state-index validation",
@@ -3178,7 +2499,9 @@ def test_raw_operator_factor_cache_reuses_cuda_factors_and_preserves_gradients(
 
     def _reject_cuda_host_list(values: torch.Tensor, *args: object, **kwargs: object):
         if values.device.type == "cuda":
-            raise AssertionError("repeated operator forward copied CUDA data to a host list")
+            raise AssertionError(
+                "repeated operator forward copied CUDA data to a host list"
+            )
         return original_tolist(values, *args, **kwargs)
 
     def _reject_cuda_cpu(values: torch.Tensor, *args: object, **kwargs: object):
@@ -3207,68 +2530,6 @@ def test_raw_operator_factor_cache_reuses_cuda_factors_and_preserves_gradients(
         assert gradient is not None
         assert gradient.device.type == "cpu"
         assert torch.isfinite(gradient).all()
-
-
-def test_heterograph_component_node_collection_accepts_equal_duplicate_observations() -> None:
-    model = _FeatureAttentionHeterographClassifier.__new__(
-        _FeatureAttentionHeterographClassifier
-    )
-    nn.Module.__init__(model)
-    model.aligner = SimpleNamespace(config=SimpleNamespace(max_batch_size=None))
-    raw_graph = _shared_source_raw_graph()
-    payload = _shared_source_payload()
-
-    groups = list(
-        model._collect_component_node_groups(
-            raw_graph,
-            (payload,),
-            aligner=model.aligner,
-            position_mask=payload.position_mask,
-        )
-    )
-
-    assert len(groups) == 1
-    node_indices, values = groups[0]
-    assert torch.equal(node_indices, torch.tensor([0, 1, 2], dtype=torch.long))
-    assert values.shape == (1, 1, 3, 6)
-    expected = torch.tensor(
-        [
-            [
-                [
-                    [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
-                    [21.0, 22.0, 31.0, 32.0, 11.0, 12.0],
-                    [23.0, 24.0, 33.0, 34.0, 13.0, 14.0],
-                ]
-            ]
-        ],
-        dtype=torch.float32,
-    )
-    torch.testing.assert_close(values, expected)
-
-
-def test_heterograph_component_node_collection_preserves_promoted_dtype() -> None:
-    probe = _Probe()
-    payload = _complete_payload()
-    payload = replace(
-        payload,
-        source_clean=payload.source_clean.to(dtype=torch.float64),
-        source_corrupt=payload.source_corrupt.to(dtype=torch.float64),
-        dest_grad=payload.dest_grad.to(dtype=torch.float64),
-        source_grad=payload.source_grad.to(dtype=torch.float64),
-        dest_clean=payload.dest_clean.to(dtype=torch.float64),
-        dest_corrupt=payload.dest_corrupt.to(dtype=torch.float64),
-    )
-
-    groups = list(
-        probe._collect_component_node_groups(
-            _complete_raw_graph(),
-            (payload,),
-            aligner=probe.aligner,
-            position_mask=payload.position_mask,
-        )
-    )
-
-    assert groups[0][1].dtype == torch.float64
 
 
 def test_component_node_collection_yields_each_chunk_before_collecting_next() -> None:
@@ -3343,29 +2604,13 @@ def test_role_slot_packing_promotes_mixed_role_output_dtypes() -> None:
     )
 
 
-def test_heterograph_component_node_collection_rejects_disagreeing_duplicate_observations() -> None:
-    model = _FeatureAttentionHeterographClassifier.__new__(
-        _FeatureAttentionHeterographClassifier
-    )
-    nn.Module.__init__(model)
-    model.aligner = SimpleNamespace(config=SimpleNamespace(max_batch_size=None))
-    raw_graph = _shared_source_raw_graph()
-    payload = _shared_source_payload(disagree=True)
-
-    with pytest.raises(ValueError, match="component node observations disagree"):
-        list(
-            model._collect_component_node_groups(
-                raw_graph,
-                (payload,),
-                aligner=model.aligner,
-                position_mask=payload.position_mask,
-            )
-        )
-
-
-def test_operator_transport_uses_per_edge_batched_matmul(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_operator_transport_uses_per_edge_batched_matmul(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     def _reject_einsum(*args: object, **kwargs: object) -> None:
-        raise AssertionError("operator transport must not materialize einsum temporaries")
+        raise AssertionError(
+            "edge operator features must use torch.bmm, not torch.einsum"
+        )
 
     monkeypatch.setattr(feature_attention_adapter.torch, "einsum", _reject_einsum)
     raw_graph = RawGraphArtifact(
@@ -3383,7 +2628,8 @@ def test_operator_transport_uses_per_edge_batched_matmul(monkeypatch: pytest.Mon
                 dst_module_name="v0",
                 src_head_idx=None,
                 dst_head_idx=None,
-                write_matrix=torch.arange(39, dtype=torch.float32).reshape(3, 13) / 17.0,
+                write_matrix=torch.arange(39, dtype=torch.float32).reshape(3, 13)
+                / 17.0,
                 read_matrix=torch.arange(65, dtype=torch.float32).reshape(13, 5) / 19.0,
             ),
             RawGraphEdgeRecord(
@@ -3396,8 +2642,10 @@ def test_operator_transport_uses_per_edge_batched_matmul(monkeypatch: pytest.Mon
                 dst_module_name="v1",
                 src_head_idx=None,
                 dst_head_idx=None,
-                write_matrix=torch.arange(39, 78, dtype=torch.float32).reshape(3, 13) / 23.0,
-                read_matrix=torch.arange(65, 130, dtype=torch.float32).reshape(13, 5) / 29.0,
+                write_matrix=torch.arange(39, 78, dtype=torch.float32).reshape(3, 13)
+                / 23.0,
+                read_matrix=torch.arange(65, 130, dtype=torch.float32).reshape(13, 5)
+                / 29.0,
             ),
         ),
         num_nodes=4,
@@ -3493,48 +2741,6 @@ def test_edge_operator_role_specs_reuse_coordinate_ids_across_roles() -> None:
     ]
 
 
-def test_heterograph_edge_node_tokens_exclude_unmodified_node_features() -> None:
-    specs = _Probe()._edge_operator_group_role_features(
-        _raw_graph(),
-        _payload(),
-        position_mask=torch.tensor([[True]]),
-        device=torch.device("cpu"),
-    )
-
-    assert [spec.role_id for spec in specs] == [
-        _ROLE_W_CLEAN,
-        _ROLE_W_CORRUPT,
-        _ROLE_WT_GRAD,
-    ]
-    expected = {
-        "w_clean": torch.tensor([-5.0, -6.0]),
-        "w_corrupt": torch.tensor([110.0, 128.0]),
-        "wt_grad": torch.tensor([-34.5, -78.5]),
-    }
-    for spec in specs:
-        torch.testing.assert_close(spec.values[0, 0, 0], expected[spec.name])
-
-
-def test_heterograph_edge_role_specs_exclude_unmodified_node_roles() -> None:
-    specs = _Probe()._edge_operator_group_role_features(
-        _raw_graph(),
-        _payload(),
-        position_mask=torch.tensor([[True]]),
-        device=torch.device("cpu"),
-    )
-
-    assert [spec.role_id for spec in specs] == [
-        _ROLE_W_CLEAN,
-        _ROLE_W_CORRUPT,
-        _ROLE_WT_GRAD,
-    ]
-    assert [spec.coordinate_ids.tolist() for spec in specs] == [
-        [[2, 3]],
-        [[2, 3]],
-        [[0, 1]],
-    ]
-
-
 def test_component_nodes_fail_closed_when_raw_roles_are_missing() -> None:
     probe = _Probe()
     with pytest.raises(ValueError, match="missing gradient"):
@@ -3548,7 +2754,9 @@ def test_component_nodes_fail_closed_when_raw_roles_are_missing() -> None:
         )
 
 
-def test_component_nodes_fail_closed_when_original_node_has_no_coordinate_width() -> None:
+def test_component_nodes_fail_closed_when_original_node_has_no_coordinate_width() -> (
+    None
+):
     probe = _Probe()
     isolated_graph = replace(
         _complete_raw_graph(),
@@ -3582,11 +2790,17 @@ def test_component_nodes_pack_complete_raw_roles_without_padding_same_width() ->
     node_indices, values = groups[0]
     assert node_indices.tolist() == [0, 1]
     assert values.shape == (1, 1, 2, 6)
-    assert torch.allclose(values[0, 0, 0], torch.tensor([1.0, 2.0, 5.0, 6.0, 11.0, 12.0]))
-    assert torch.allclose(values[0, 0, 1], torch.tensor([3.0, 4.0, 7.0, 8.0, 13.0, 14.0]))
+    assert torch.allclose(
+        values[0, 0, 0], torch.tensor([1.0, 2.0, 5.0, 6.0, 11.0, 12.0])
+    )
+    assert torch.allclose(
+        values[0, 0, 1], torch.tensor([3.0, 4.0, 7.0, 8.0, 13.0, 14.0])
+    )
 
 
-def test_component_node_role_specs_reuse_one_coordinate_table_per_original_node() -> None:
+def test_component_node_role_specs_reuse_one_coordinate_table_per_original_node() -> (
+    None
+):
     probe = _Probe()
     groups = list(
         probe._collect_component_node_groups(
@@ -3651,25 +2865,6 @@ def test_line_graph_forward_rejects_original_group_position_mask_mismatch(
         position_mask=torch.tensor([[True, True]], dtype=torch.bool),
     )
     model = FeatureAttentionLineGraphClassifier(
-        input_dim=_TEST_RAW_INPUT_DIM,
-        feature_creation=FEATURE_CREATION_RAW,
-        aligner_config=FeatureAttentionConfig(output_dim=4, max_batch_size=1),
-    )
-
-    with pytest.raises(ValueError, match="position_mask does not match"):
-        model.forward_prompt_pool(prompt_pool, reduce="mean")
-
-
-def test_heterograph_forward_rejects_original_group_position_mask_mismatch(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _patch_classifier_dependencies(monkeypatch, output_dim=4)
-    base_pool = _multi_edge_raw_prompt_pool()
-    prompt_pool = replace(
-        base_pool,
-        position_mask=torch.tensor([[True, True]], dtype=torch.bool),
-    )
-    model = FeatureAttentionHeterographClassifier(
         input_dim=_TEST_RAW_INPUT_DIM,
         feature_creation=FEATURE_CREATION_RAW,
         aligner_config=FeatureAttentionConfig(output_dim=4, max_batch_size=1),
@@ -3748,52 +2943,31 @@ def test_line_graph_classifier_rejects_missing_or_duplicate_group_edges(
     missing_pool = replace(
         prompt_pool,
         group_payloads=(
-            replace(prompt_pool.group_payloads[0], edge_indices=torch.tensor([0], dtype=torch.long)),
+            replace(
+                prompt_pool.group_payloads[0],
+                edge_indices=torch.tensor([0], dtype=torch.long),
+            ),
         ),
     )
-    with pytest.raises(ValueError, match="cover every original edge exactly once.*missing=\\[1\\]"):
+    with pytest.raises(
+        ValueError, match="cover every original edge exactly once.*missing=\\[1\\]"
+    ):
         model.forward_prompt_pool(missing_pool)
 
     duplicated_pool = replace(
         prompt_pool,
         group_payloads=(
-            replace(prompt_pool.group_payloads[0], edge_indices=torch.tensor([0, 0], dtype=torch.long)),
+            replace(
+                prompt_pool.group_payloads[0],
+                edge_indices=torch.tensor([0, 0], dtype=torch.long),
+            ),
         ),
     )
     with pytest.raises(ValueError, match="duplicated=\\[0\\]"):
         model.forward_prompt_pool(duplicated_pool)
 
 
-def test_heterograph_classifier_rejects_missing_or_duplicate_group_edges(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _patch_classifier_dependencies(monkeypatch, output_dim=4)
-    model = FeatureAttentionHeterographClassifier(
-        input_dim=_TEST_RAW_INPUT_DIM,
-        feature_creation=FEATURE_CREATION_RAW,
-    )
-    prompt_pool = _multi_edge_raw_prompt_pool()
-
-    missing_pool = replace(
-        prompt_pool,
-        group_payloads=(
-            replace(prompt_pool.group_payloads[0], edge_indices=torch.tensor([0], dtype=torch.long)),
-        ),
-    )
-    with pytest.raises(ValueError, match="cover every original edge exactly once.*missing=\\[1\\]"):
-        model.forward_prompt_pool(missing_pool)
-
-    duplicated_pool = replace(
-        prompt_pool,
-        group_payloads=(
-            replace(prompt_pool.group_payloads[0], edge_indices=torch.tensor([0, 0], dtype=torch.long)),
-        ),
-    )
-    with pytest.raises(ValueError, match="duplicated=\\[0\\]"):
-        model.forward_prompt_pool(duplicated_pool)
-
-
-def test_line_graph_classifier_rejects_dense_prompt_pool_bypass(
+def test_line_graph_classifier_requires_raw_prompt_pool(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _patch_classifier_dependencies(monkeypatch, output_dim=4)
@@ -3801,24 +2975,10 @@ def test_line_graph_classifier_rejects_dense_prompt_pool_bypass(
         input_dim=_TEST_RAW_INPUT_DIM,
         feature_creation=FEATURE_CREATION_RAW,
     )
-    line_graph = DirectedLineGraph(
-        edge_index=torch.empty((2, 0), dtype=torch.long),
-        pivot_node_index=torch.empty((0,), dtype=torch.long),
-        num_nodes=2,
-    )
-    dense_pool = DensePromptPool(
-        pool=FeatureBankPool.TRAIN_SUPPORT,
-        line_graph=line_graph,
-        dense_features=torch.ones((1, 2, 2, 4)),
-        node_labels=torch.tensor([1.0, 0.0]),
-        original_edge_index=torch.tensor([[0, 1], [1, 0]], dtype=torch.long),
-        position_mask=torch.tensor([[True, True]], dtype=torch.bool),
-        clean_inputs=torch.tensor([[1, 2]], dtype=torch.long),
-        corrupt_inputs=torch.tensor([[3, 4]], dtype=torch.long),
-    )
+    unsupported_pool = SimpleNamespace(context_features=torch.ones((1, 2, 2, 4)))
 
-    with pytest.raises(TypeError, match="requires raw grouped prompt support"):
-        model.forward_prompt_pool(dense_pool)
+    with pytest.raises(TypeError, match="requires RawPromptPool support"):
+        model.forward_prompt_pool(unsupported_pool)
 
 
 def test_line_graph_classifier_preserves_prompt_pool_line_graph_connectivity(
@@ -3834,11 +2994,8 @@ def test_line_graph_classifier_preserves_prompt_pool_line_graph_connectivity(
     model.forward_prompt_pool(prompt_pool, reduce="mean")
 
     assert model.graph_learner.last_edge_index is not None
-    torch.testing.assert_close(
-        model.graph_learner.last_edge_index,
-        prompt_pool.line_graph.edge_index,
-    )
-    assert prompt_pool.line_graph.graph_connectivity == GRAPH_CONNECTIVITY_NO_EDGES
+    assert model.graph_learner.last_edge_index.numel() == 0
+    assert prompt_pool.graph_connectivity == GRAPH_CONNECTIVITY_NO_EDGES
 
 
 def test_line_graph_classifier_packs_canonical_raw_slots_in_global_edge_order(
@@ -3863,7 +3020,10 @@ def test_line_graph_classifier_packs_canonical_raw_slots_in_global_edge_order(
         (1, 1, 2, 2),
         (1, 1, 2, 2),
     ]
-    assert all(torch.equal(call["position_mask"], torch.ones((1, 1), dtype=torch.bool)) for call in aligners[0].calls)
+    assert all(
+        torch.equal(call["position_mask"], torch.ones((1, 1), dtype=torch.bool))
+        for call in aligners[0].calls
+    )
     assert all(call["feature_embeddings"] is not None for call in aligners[0].calls)
     assert aligners[0].calls[0]["feature_embeddings"][:, :, 0].tolist() == [
         [0, 1],
@@ -3966,7 +3126,9 @@ def test_line_graph_classifier_reuses_shared_canonical_node_roles(
             output_dim=4,
         ),
     )
-    torch.testing.assert_close(captured_features[0, 0, 0:8], captured_features[0, 1, 0:8])
+    torch.testing.assert_close(
+        captured_features[0, 0, 0:8], captured_features[0, 1, 0:8]
+    )
 
 
 def test_line_graph_classifier_rejects_disagreeing_shared_node_observations(
@@ -3978,82 +3140,12 @@ def test_line_graph_classifier_rejects_disagreeing_shared_node_observations(
         feature_creation=FEATURE_CREATION_RAW,
     )
 
-    with pytest.raises(ValueError, match="component node observations disagree.*node 0 clean"):
-        model.forward_prompt_pool(_shared_source_raw_prompt_pool(disagree=True), reduce="mean")
-
-
-def test_heterograph_classifier_reuses_shared_canonical_node_roles(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    aligners = _patch_classifier_dependencies(monkeypatch, output_dim=4)
-    model = FeatureAttentionHeterographClassifier(
-        input_dim=_TEST_RAW_INPUT_DIM,
-        feature_creation=FEATURE_CREATION_RAW,
-    )
-    with torch.no_grad():
-        model.feature_role_embeddings.weight.zero_()
-    prompt_pool = _shared_source_raw_prompt_pool()
-
-    model.forward_prompt_pool(prompt_pool, reduce="mean")
-
-    assert len(aligners) == 1
-    assert [tuple(call["features"].shape) for call in aligners[0].calls] == [
-        (1, 1, 3, 2),
-        (1, 1, 3, 2),
-        (1, 1, 3, 2),
-        (1, 1, 2, 2),
-        (1, 1, 2, 2),
-        (1, 1, 2, 2),
-    ]
-    captured = model.graph_learner.last_call
-    assert captured is not None
-    node_features = captured["node_features"]
-    edge_features = captured["edge_features"]
-    assert isinstance(node_features, torch.Tensor)
-    assert isinstance(edge_features, torch.Tensor)
-    assert node_features.shape == (1, 3, 24)
-    assert edge_features.shape == (1, 2, 24)
-    torch.testing.assert_close(
-        node_features[0, 0],
-        _fixed_role_slot_vector_from_calls(
-            aligners[0].calls,
-            object_index=0,
-            output_dim=4,
-            role_ids=(_ROLE_CLEAN, _ROLE_CORRUPT, _ROLE_GRAD),
-        ),
-    )
-    torch.testing.assert_close(
-        node_features[0, 1],
-        _fixed_role_slot_vector_from_calls(
-            aligners[0].calls,
-            object_index=1,
-            output_dim=4,
-            role_ids=(_ROLE_CLEAN, _ROLE_CORRUPT, _ROLE_GRAD),
-        ),
-    )
-    torch.testing.assert_close(
-        edge_features[0, 0],
-        _fixed_role_slot_vector_from_calls(
-            aligners[0].calls,
-            object_index=0,
-            output_dim=4,
-            offset=3,
-            role_ids=(_ROLE_W_CLEAN, _ROLE_W_CORRUPT, _ROLE_WT_GRAD),
-        ),
-    )
-
-
-def test_heterograph_classifier_rejects_disagreeing_shared_node_observations(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _patch_classifier_dependencies(monkeypatch, output_dim=4)
-    model = FeatureAttentionHeterographClassifier(
-        input_dim=_TEST_RAW_INPUT_DIM,
-        feature_creation=FEATURE_CREATION_RAW,
-    )
-
-    with pytest.raises(ValueError, match="component node observations disagree.*node 0 clean"):
-        model.forward_prompt_pool(_shared_source_raw_prompt_pool(disagree=True), reduce="mean")
+    with pytest.raises(
+        ValueError, match="component node observations disagree.*node 0 clean"
+    ):
+        model.forward_prompt_pool(
+            _shared_source_raw_prompt_pool(disagree=True), reduce="mean"
+        )
 
 
 def test_line_graph_classifier_chunks_raw_groups_before_operator_transport(
@@ -4072,7 +3164,8 @@ def test_line_graph_classifier_chunks_raw_groups_before_operator_transport(
         clean: torch.Tensor,
         corrupt: torch.Tensor,
         grad: torch.Tensor,
-        operator_factors: feature_attention_adapter._RawOperatorFactorBatch | None = None,
+        operator_factors: feature_attention_adapter._RawOperatorFactorBatch
+        | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         transport_edge_counts.append(int(payload_group.edge_indices.numel()))
         return original_transport(
@@ -4084,7 +3177,9 @@ def test_line_graph_classifier_chunks_raw_groups_before_operator_transport(
             operator_factors=operator_factors,
         )
 
-    monkeypatch.setattr(feature_attention_adapter, "_edge_operator_transports", _capture_transport)
+    monkeypatch.setattr(
+        feature_attention_adapter, "_edge_operator_transports", _capture_transport
+    )
 
     def _capture_dense_bank(
         values: torch.Tensor,
@@ -4101,7 +3196,9 @@ def test_line_graph_classifier_chunks_raw_groups_before_operator_transport(
             device=device,
         )
 
-    monkeypatch.setattr(feature_attention_adapter, "_dense_payload_bank", _capture_dense_bank)
+    monkeypatch.setattr(
+        feature_attention_adapter, "_dense_payload_bank", _capture_dense_bank
+    )
     model = FeatureAttentionLineGraphClassifier(
         input_dim=_TEST_RAW_INPUT_DIM,
         feature_creation=FEATURE_CREATION_RAW,
@@ -4109,7 +3206,14 @@ def test_line_graph_classifier_chunks_raw_groups_before_operator_transport(
     )
     with torch.no_grad():
         model.feature_role_embeddings.weight.zero_()
-        for role_id in (_ROLE_CLEAN, _ROLE_CORRUPT, _ROLE_GRAD, _ROLE_W_CLEAN, _ROLE_W_CORRUPT, _ROLE_WT_GRAD):
+        for role_id in (
+            _ROLE_CLEAN,
+            _ROLE_CORRUPT,
+            _ROLE_GRAD,
+            _ROLE_W_CLEAN,
+            _ROLE_W_CORRUPT,
+            _ROLE_WT_GRAD,
+        ):
             model.feature_role_embeddings.weight[role_id, 0] = 100.0 * float(role_id)
     prompt_pool = _multi_edge_raw_prompt_pool()
 
@@ -4124,10 +3228,22 @@ def test_line_graph_classifier_chunks_raw_groups_before_operator_transport(
     ] * 18
     assert aligners[0].calls[0]["feature_embeddings"] is not None
     assert aligners[0].calls[0]["feature_embeddings"][0, :, 0].tolist() == [0.0, 1.0]
-    assert aligners[0].calls[1]["feature_embeddings"][0, :, 0].tolist() == [100.0, 101.0]
-    assert aligners[0].calls[2]["feature_embeddings"][0, :, 0].tolist() == [200.0, 201.0]
-    assert aligners[0].calls[12]["feature_embeddings"][0, :, 0].tolist() == [306.0, 307.0]
-    assert aligners[0].calls[15]["feature_embeddings"][0, :, 0].tolist() == [302.0, 303.0]
+    assert aligners[0].calls[1]["feature_embeddings"][0, :, 0].tolist() == [
+        100.0,
+        101.0,
+    ]
+    assert aligners[0].calls[2]["feature_embeddings"][0, :, 0].tolist() == [
+        200.0,
+        201.0,
+    ]
+    assert aligners[0].calls[12]["feature_embeddings"][0, :, 0].tolist() == [
+        306.0,
+        307.0,
+    ]
+    assert aligners[0].calls[15]["feature_embeddings"][0, :, 0].tolist() == [
+        302.0,
+        303.0,
+    ]
     captured_features = model.graph_learner.last_context_features
     assert captured_features is not None
     assert captured_features.shape == (1, 2, 24)
@@ -4226,11 +3342,7 @@ def test_line_graph_classifier_wires_token_position_source_branch(
     prompt_pool = RawPromptPool(
         pool=FeatureBankPool.TRAIN_SUPPORT,
         raw_graph=raw_graph,
-        line_graph=DirectedLineGraph(
-            edge_index=torch.empty((2, 0), dtype=torch.long),
-            pivot_node_index=torch.empty((0,), dtype=torch.long),
-            num_nodes=1,
-        ),
+        graph_connectivity=GRAPH_CONNECTIVITY_OBSERVED,
         node_labels=raw_graph.ground_truth_mask,
         group_payloads=(payload_group,),
         position_mask=payload_group.position_mask,
@@ -4341,7 +3453,6 @@ def test_line_graph_classifier_uses_real_tabpfn_custom_embedding_boundary(
             num_layers=1,
             num_heads=1,
             max_batch_size=16,
-            train_upstream=False,
         ),
     )
     prompt_pool = _multi_edge_raw_prompt_pool()
@@ -4363,13 +3474,6 @@ def test_line_graph_feature_attention_query_chunks_single_wide_raw_item(
         "DAGformerLineGraphClassifier",
         _CaptureLineGraphLearner,
     )
-    events: list[dict[str, object]] = []
-    monkeypatch.setenv("MI_PROFILE_EVENTS", "1")
-    monkeypatch.setenv("MI_PROFILE_STDOUT", "0")
-    monkeypatch.setattr(
-        "mi.utils.memory_profile._write_profile_payload",
-        lambda payload: events.append(dict(payload)),
-    )
     model = FeatureAttentionLineGraphClassifier(
         input_dim=6 * 8,
         feature_creation=FEATURE_CREATION_RAW,
@@ -4379,7 +3483,6 @@ def test_line_graph_feature_attention_query_chunks_single_wide_raw_item(
             num_heads=1,
             max_batch_size=100,
             max_feature_axis_attention_score_elements=6,
-            train_upstream=False,
         ),
     )
     prompt_pool = _multi_edge_raw_prompt_pool()
@@ -4388,20 +3491,6 @@ def test_line_graph_feature_attention_query_chunks_single_wide_raw_item(
         logits, edge_losses = model.forward_prompt_pool(prompt_pool, reduce="mean")
 
     captured_features = model.graph_learner.last_context_features
-    summary_stream_starts = [
-        event
-        for event in events
-        if event.get("tag")
-        == "tabpfn 1d feature attention summary-token streamed attention"
-        and event.get("phase") == "start"
-    ]
-    model_call_starts = [
-        event
-        for event in events
-        if event.get("tag") == "tabpfn 1d feature attention model call"
-        and event.get("phase") == "start"
-        and event["fields"]["feature_axis_tokens"] == 3
-    ]
     assert edge_losses == []
     assert logits.shape == (2, 48)
     assert torch.isfinite(logits).all()
@@ -4409,386 +3498,6 @@ def test_line_graph_feature_attention_query_chunks_single_wide_raw_item(
     assert captured_features is not None
     assert captured_features.shape == (1, 2, 48)
     assert torch.isfinite(captured_features).all()
-    assert summary_stream_starts
-    assert model_call_starts
-    assert all(
-        event["fields"]["feature_axis_token_state_streaming_applied"] is True
-        for event in model_call_starts
-    )
-    assert all(
-        event["fields"]["feature_axis_query_chunking_applied"] is True
-        for event in model_call_starts
-    )
-    assert all(
-        event["fields"]["feature_axis_key_value_chunking_applied"] is True
-        for event in model_call_starts
-    )
-    assert all(
-        event["fields"]["feature_axis_key_value_chunk_tokens"]
-        == event["fields"]["feature_axis_query_chunk_tokens"]
-        for event in model_call_starts
-    )
-
-
-def test_heterograph_feature_attention_query_chunks_single_wide_raw_item(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        dagformer_adapter,
-        "StructuralHeterographDAGformerClassifier",
-        _CaptureHeterographLearner,
-    )
-    events: list[dict[str, object]] = []
-    monkeypatch.setenv("MI_PROFILE_EVENTS", "1")
-    monkeypatch.setenv("MI_PROFILE_STDOUT", "0")
-    monkeypatch.setattr(
-        "mi.utils.memory_profile._write_profile_payload",
-        lambda payload: events.append(dict(payload)),
-    )
-    model = FeatureAttentionHeterographClassifier(
-        input_dim=6 * 8,
-        feature_creation=FEATURE_CREATION_RAW,
-        aligner_config=FeatureAttentionConfig(
-            output_dim=8,
-            num_layers=1,
-            num_heads=1,
-            max_batch_size=100,
-            max_feature_axis_attention_score_elements=6,
-            train_upstream=False,
-        ),
-    )
-    prompt_pool = _multi_edge_raw_prompt_pool()
-
-    with torch.no_grad():
-        logits, edge_losses = model.forward_prompt_pool(prompt_pool, reduce="mean")
-
-    summary_stream_starts = [
-        event
-        for event in events
-        if event.get("tag")
-        == "tabpfn 1d feature attention summary-token streamed attention"
-        and event.get("phase") == "start"
-    ]
-    model_call_starts = [
-        event
-        for event in events
-        if event.get("tag") == "tabpfn 1d feature attention model call"
-        and event.get("phase") == "start"
-        and event["fields"]["feature_axis_tokens"] == 3
-    ]
-    assert edge_losses == []
-    assert logits.shape == (2, 48)
-    assert torch.isfinite(logits).all()
-    assert model.graph_learner.context_batch_sizes == [1]
-    assert model.graph_learner.last_call is not None
-    assert torch.isfinite(model.graph_learner.last_call["node_features"]).all()
-    assert torch.isfinite(model.graph_learner.last_call["edge_features"]).all()
-    assert summary_stream_starts
-    assert model_call_starts
-    assert all(
-        event["fields"]["feature_axis_token_state_streaming_applied"] is True
-        for event in model_call_starts
-    )
-    assert all(
-        event["fields"]["feature_axis_query_chunking_applied"] is True
-        for event in model_call_starts
-    )
-    assert all(
-        event["fields"]["feature_axis_key_value_chunking_applied"] is True
-        for event in model_call_starts
-    )
-    assert all(
-        event["fields"]["feature_axis_key_value_chunk_tokens"]
-        == event["fields"]["feature_axis_query_chunk_tokens"]
-        for event in model_call_starts
-    )
-
-
-def test_heterograph_classifier_wires_component_and_edge_tokens_separately(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    aligners = _patch_classifier_dependencies(monkeypatch, output_dim=4)
-    model = FeatureAttentionHeterographClassifier(
-        input_dim=_TEST_RAW_INPUT_DIM,
-        feature_creation=FEATURE_CREATION_RAW,
-    )
-    assert model.graph_learner.use_node_type_embedding is False
-    _set_role_embedding_offsets(model)
-    prompt_pool = _multi_edge_raw_prompt_pool()
-
-    model.forward_prompt_pool(prompt_pool, reduce="mean")
-
-    assert len(aligners) == 1
-    assert [tuple(call["features"].shape) for call in aligners[0].calls] == [
-        (1, 1, 4, 2),
-        (1, 1, 4, 2),
-        (1, 1, 4, 2),
-        (1, 1, 2, 2),
-        (1, 1, 2, 2),
-        (1, 1, 2, 2),
-    ]
-    assert aligners[0].calls[0]["feature_embeddings"][:, :, 0].tolist() == [
-        [0, 1],
-        [2, 3],
-        [4, 5],
-        [6, 7],
-    ]
-    assert aligners[0].calls[1]["feature_embeddings"][:, :, 0].tolist() == [
-        [100, 101],
-        [102, 103],
-        [104, 105],
-        [106, 107],
-    ]
-    assert aligners[0].calls[3]["feature_embeddings"][:, :, 0].tolist() == [
-        [306, 307],
-        [302, 303],
-    ]
-    captured = model.graph_learner.last_call
-    assert captured is not None
-    node_features = captured["node_features"]
-    edge_features = captured["edge_features"]
-    assert isinstance(node_features, torch.Tensor)
-    assert isinstance(edge_features, torch.Tensor)
-    assert node_features.shape == (1, 4, 24)
-    assert edge_features.shape == (1, 2, 24)
-    torch.testing.assert_close(
-        node_features[0, 0],
-        _fixed_role_slot_vector_from_calls(
-            aligners[0].calls,
-            object_index=0,
-            output_dim=4,
-            role_ids=(_ROLE_CLEAN, _ROLE_CORRUPT, _ROLE_GRAD),
-        ),
-    )
-    torch.testing.assert_close(
-        node_features[0, 3],
-        _fixed_role_slot_vector_from_calls(
-            aligners[0].calls,
-            object_index=3,
-            output_dim=4,
-            role_ids=(_ROLE_CLEAN, _ROLE_CORRUPT, _ROLE_GRAD),
-        ),
-    )
-    torch.testing.assert_close(
-        edge_features[0, 0],
-        _fixed_role_slot_vector_from_calls(
-            aligners[0].calls,
-            object_index=1,
-            output_dim=4,
-            offset=3,
-            role_ids=(_ROLE_W_CLEAN, _ROLE_W_CORRUPT, _ROLE_WT_GRAD),
-        ),
-    )
-    torch.testing.assert_close(
-        edge_features[0, 1],
-        _fixed_role_slot_vector_from_calls(
-            aligners[0].calls,
-            object_index=0,
-            output_dim=4,
-            offset=3,
-            role_ids=(_ROLE_W_CLEAN, _ROLE_W_CORRUPT, _ROLE_WT_GRAD),
-        ),
-    )
-
-
-def test_heterograph_classifier_chunks_edge_groups_before_operator_transport(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    aligners = _patch_classifier_dependencies(monkeypatch, output_dim=4)
-    transport_edge_counts: list[int] = []
-    dense_bank_shapes: list[tuple[str, tuple[int, ...]]] = []
-    original_transport = feature_attention_adapter._edge_operator_transports
-    original_dense_bank = feature_attention_adapter._dense_payload_bank
-
-    def _capture_transport(
-        raw_graph: RawGraphArtifact,
-        payload_group: EdgeShapeGroupPayload,
-        *,
-        clean: torch.Tensor,
-        corrupt: torch.Tensor,
-        grad: torch.Tensor,
-        operator_factors: feature_attention_adapter._RawOperatorFactorBatch | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        transport_edge_counts.append(int(payload_group.edge_indices.numel()))
-        return original_transport(
-            raw_graph,
-            payload_group,
-            clean=clean,
-            corrupt=corrupt,
-            grad=grad,
-            operator_factors=operator_factors,
-        )
-
-    monkeypatch.setattr(feature_attention_adapter, "_edge_operator_transports", _capture_transport)
-
-    def _capture_dense_bank(
-        values: torch.Tensor,
-        *,
-        payload_group: EdgeShapeGroupPayload,
-        role: str,
-        device: torch.device,
-    ) -> torch.Tensor:
-        dense_bank_shapes.append((role, tuple(values.shape)))
-        return original_dense_bank(
-            values,
-            payload_group=payload_group,
-            role=role,
-            device=device,
-        )
-
-    monkeypatch.setattr(feature_attention_adapter, "_dense_payload_bank", _capture_dense_bank)
-    model = FeatureAttentionHeterographClassifier(
-        input_dim=_TEST_RAW_INPUT_DIM,
-        feature_creation=FEATURE_CREATION_RAW,
-        aligner_config=FeatureAttentionConfig(output_dim=4, max_batch_size=1),
-    )
-    with torch.no_grad():
-        model.feature_role_embeddings.weight.zero_()
-        for role_id in (_ROLE_W_CLEAN, _ROLE_W_CORRUPT, _ROLE_WT_GRAD):
-            model.feature_role_embeddings.weight[role_id, 0] = 100.0 * float(role_id)
-    prompt_pool = _multi_edge_raw_prompt_pool()
-
-    model.forward_prompt_pool(prompt_pool, reduce="mean")
-
-    assert transport_edge_counts == [1, 1]
-    assert dense_bank_shapes
-    assert max(shape[1] for _role, shape in dense_bank_shapes if len(shape) >= 2) == 1
-    node_groups = list(
-        model._collect_component_node_groups(
-            _multi_edge_raw_graph(),
-            prompt_pool.group_payloads,
-            aligner=model.aligner,
-            position_mask=prompt_pool.position_mask,
-        )
-    )
-    assert node_groups
-    assert max(int(values.shape[2]) for _node_indices, values in node_groups) == 1
-    assert len(aligners) == 1
-    assert [tuple(call["features"].shape) for call in aligners[0].calls] == [
-        (1, 1, 1, 2),
-        (1, 1, 1, 2),
-        (1, 1, 1, 2),
-        (1, 1, 1, 2),
-        (1, 1, 1, 2),
-        (1, 1, 1, 2),
-        (1, 1, 1, 2),
-        (1, 1, 1, 2),
-        (1, 1, 1, 2),
-        (1, 1, 1, 2),
-        (1, 1, 1, 2),
-        (1, 1, 1, 2),
-        (1, 1, 1, 2),
-        (1, 1, 1, 2),
-        (1, 1, 1, 2),
-        (1, 1, 1, 2),
-        (1, 1, 1, 2),
-        (1, 1, 1, 2),
-    ]
-    assert aligners[0].calls[12]["feature_embeddings"] is not None
-    assert aligners[0].calls[12]["feature_embeddings"][0, :, 0].tolist() == [
-        306.0,
-        307.0,
-    ]
-    assert aligners[0].calls[13]["feature_embeddings"][0, :, 0].tolist() == [
-        406.0,
-        407.0,
-    ]
-    assert aligners[0].calls[14]["feature_embeddings"][0, :, 0].tolist() == [
-        504.0,
-        505.0,
-    ]
-    assert aligners[0].calls[15]["feature_embeddings"][0, :, 0].tolist() == [
-        302.0,
-        303.0,
-    ]
-    captured = model.graph_learner.last_call
-    assert captured is not None
-    edge_features = captured["edge_features"]
-    assert isinstance(edge_features, torch.Tensor)
-    assert edge_features.shape == (1, 2, 24)
-    torch.testing.assert_close(
-        edge_features[0, 0],
-        _fixed_role_slot_vector_from_calls(
-            aligners[0].calls,
-            object_index=0,
-            output_dim=4,
-            offset=15,
-            role_ids=(_ROLE_W_CLEAN, _ROLE_W_CORRUPT, _ROLE_WT_GRAD),
-        ),
-    )
-    torch.testing.assert_close(
-        edge_features[0, 1],
-        _fixed_role_slot_vector_from_calls(
-            aligners[0].calls,
-            object_index=0,
-            output_dim=4,
-            offset=12,
-            role_ids=(_ROLE_W_CLEAN, _ROLE_W_CORRUPT, _ROLE_WT_GRAD),
-        ),
-    )
-
-
-def test_heterograph_classifier_streamed_eval_matches_full_context_feature_attention(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    aligners: list[_CaptureContextAligner] = []
-
-    def _make_capture_aligner(config: FeatureAttentionConfig) -> _CaptureContextAligner:
-        aligner = _CaptureContextAligner(
-            output_dim=4,
-            embedding_offset=1000 * len(aligners),
-            max_batch_size=config.max_batch_size,
-        )
-        aligners.append(aligner)
-        return aligner
-
-    monkeypatch.setattr(feature_attention_adapter, "_make_aligner", _make_capture_aligner)
-    prompt_pool = _with_two_valid_contexts(_multi_edge_raw_prompt_pool())
-    monkeypatch.setattr(
-        dagformer_adapter,
-        "StructuralHeterographDAGformerClassifier",
-        _CaptureHeterographLearner,
-    )
-    reference = FeatureAttentionHeterographClassifier(
-        input_dim=_TEST_RAW_INPUT_DIM,
-        feature_creation=FEATURE_CREATION_RAW,
-        aligner_config=FeatureAttentionConfig(output_dim=4, max_batch_size=None),
-    )
-    monkeypatch.setattr(
-        dagformer_adapter,
-        "StructuralHeterographDAGformerClassifier",
-        _StreamingHeterographLearner,
-    )
-    streamed = FeatureAttentionHeterographClassifier(
-        input_dim=_TEST_RAW_INPUT_DIM,
-        feature_creation=FEATURE_CREATION_RAW,
-        aligner_config=FeatureAttentionConfig(output_dim=4, max_batch_size=1),
-    )
-    with torch.no_grad():
-        reference.feature_role_embeddings.weight.zero_()
-        streamed.feature_role_embeddings.weight.zero_()
-
-    reference.eval()
-    streamed.eval()
-    with torch.no_grad():
-        reference_logits, reference_losses = reference.forward_prompt_pool(
-            prompt_pool,
-            reduce="mean",
-        )
-        streamed_logits, streamed_losses = streamed.forward_prompt_pool(
-            prompt_pool,
-            reduce="mean",
-        )
-
-    assert reference_losses == []
-    assert streamed_losses == []
-    torch.testing.assert_close(streamed_logits, reference_logits)
-    assert reference.graph_learner.context_batch_sizes == [2]
-    assert streamed.graph_learner.context_batch_sizes == [1, 1]
-    assert all(
-        int(call["features"].shape[0]) == 1
-        for call in streamed.aligner.calls
-    )
 
 
 def test_line_graph_classifier_streamed_eval_matches_full_context_feature_attention(
@@ -4805,7 +3514,9 @@ def test_line_graph_classifier_streamed_eval_matches_full_context_feature_attent
         aligners.append(aligner)
         return aligner
 
-    monkeypatch.setattr(feature_attention_adapter, "_make_aligner", _make_capture_aligner)
+    monkeypatch.setattr(
+        feature_attention_adapter, "_make_aligner", _make_capture_aligner
+    )
     base_pool = _multi_edge_raw_prompt_pool()
     position_mask = torch.tensor([[True, True]], dtype=torch.bool)
     prompt_pool = replace(
@@ -4898,61 +3609,10 @@ def test_line_graph_feature_attention_max_batch_bounds_inner_alignment_not_graph
     ] * 18
 
 
-def test_heterograph_feature_attention_max_batch_bounds_inner_alignment_not_graph_stream(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    aligners = _patch_classifier_dependencies(monkeypatch, output_dim=4)
-    base_pool = _multi_edge_raw_prompt_pool()
-    position_mask = torch.tensor([[True, True]], dtype=torch.bool)
-    first_edge_payload = feature_attention_adapter._slice_payload_group_edges(
-        replace(base_pool.group_payloads[0], position_mask=position_mask),
-        start=0,
-        stop=1,
-    )
-    second_edge_payload = feature_attention_adapter._slice_payload_group_edges(
-        replace(base_pool.group_payloads[0], position_mask=position_mask),
-        start=1,
-        stop=2,
-    )
-    prompt_pool = replace(
-        base_pool,
-        position_mask=position_mask,
-        group_payloads=(first_edge_payload, second_edge_payload),
-    )
-    model = FeatureAttentionHeterographClassifier(
-        input_dim=_TEST_RAW_INPUT_DIM,
-        feature_creation=FEATURE_CREATION_RAW,
-        aligner_config=FeatureAttentionConfig(output_dim=4, max_batch_size=8),
-    )
-    with torch.no_grad():
-        model.feature_role_embeddings.weight.zero_()
-    model.eval()
-
-    with torch.no_grad():
-        model.forward_prompt_pool(prompt_pool, reduce="mean")
-
-    assert model.graph_learner.context_batch_sizes == [2]
-    assert all(int(call["features"].shape[0]) == 2 for call in aligners[0].calls)
-    assert [tuple(call["features"].shape) for call in aligners[0].calls] == [
-        (2, 1, 4, 2),
-        (2, 1, 4, 2),
-        (2, 1, 4, 2),
-    ] + [
-        (2, 1, 1, 2),
-    ] * 6
-
-
 def test_line_graph_feature_attention_token_budget_chunks_inner_contexts_not_graph_stream(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     aligners = _patch_classifier_dependencies(monkeypatch, output_dim=4)
-    events: list[dict[str, object]] = []
-    monkeypatch.setenv("MI_PROFILE_EVENTS", "1")
-    monkeypatch.setenv("MI_PROFILE_STDOUT", "0")
-    monkeypatch.setattr(
-        "mi.utils.memory_profile._write_profile_payload",
-        lambda payload: events.append(dict(payload)),
-    )
     prompt_pool = _with_two_valid_contexts(_multi_edge_raw_prompt_pool())
     model = FeatureAttentionLineGraphClassifier(
         input_dim=_TEST_RAW_INPUT_DIM,
@@ -4975,59 +3635,10 @@ def test_line_graph_feature_attention_token_budget_chunks_inner_contexts_not_gra
     assert [tuple(call["features"].shape) for call in aligners[0].calls] == [
         (2, 1, 1, 2),
     ] * 18
-    plan_event = next(
-        event
-        for event in events
-        if event.get("tag") == "feature_attention line streamed plan"
-        and event.get("phase") == "mark"
+    actual_object_chunk_size = max(
+        int(call["features"].shape[2]) for call in aligners[0].calls
     )
-    actual_object_chunk_size = max(int(call["features"].shape[2]) for call in aligners[0].calls)
     assert actual_object_chunk_size == 1
-    assert plan_event["fields"]["feature_attention_max_object_count"] == actual_object_chunk_size
-
-
-def test_heterograph_feature_attention_token_budget_chunks_inner_contexts_not_graph_stream(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    aligners = _patch_classifier_dependencies(monkeypatch, output_dim=4)
-    events: list[dict[str, object]] = []
-    monkeypatch.setenv("MI_PROFILE_EVENTS", "1")
-    monkeypatch.setenv("MI_PROFILE_STDOUT", "0")
-    monkeypatch.setattr(
-        "mi.utils.memory_profile._write_profile_payload",
-        lambda payload: events.append(dict(payload)),
-    )
-    prompt_pool = _with_two_valid_contexts(_multi_edge_raw_prompt_pool())
-    model = FeatureAttentionHeterographClassifier(
-        input_dim=_TEST_RAW_INPUT_DIM,
-        feature_creation=FEATURE_CREATION_RAW,
-        aligner_config=FeatureAttentionConfig(
-            output_dim=4,
-            max_batch_size=100,
-            max_feature_axis_attention_score_elements=18,
-        ),
-    )
-    with torch.no_grad():
-        model.feature_role_embeddings.weight.zero_()
-    model.eval()
-
-    with torch.no_grad():
-        model.forward_prompt_pool(prompt_pool, reduce="mean")
-
-    assert model.graph_learner.context_batch_sizes == [2]
-    assert len(aligners[0].calls) == 18
-    assert [tuple(call["features"].shape) for call in aligners[0].calls] == [
-        (2, 1, 1, 2),
-    ] * 18
-    plan_event = next(
-        event
-        for event in events
-        if event.get("tag") == "feature_attention component_edge_incidence streamed plan"
-        and event.get("phase") == "mark"
-    )
-    actual_object_chunk_size = max(int(call["features"].shape[2]) for call in aligners[0].calls)
-    assert actual_object_chunk_size == 1
-    assert plan_event["fields"]["feature_attention_max_object_count"] == actual_object_chunk_size
 
 
 def test_line_graph_feature_attention_chunks_inner_contexts_when_graph_batch_is_full(
@@ -5056,47 +3667,12 @@ def test_line_graph_feature_attention_chunks_inner_contexts_when_graph_batch_is_
     reference.train()
     chunked.train()
 
-    reference_logits, reference_losses = reference.forward_prompt_pool(prompt_pool, reduce="mean")
-    chunked_logits, chunked_losses = chunked.forward_prompt_pool(prompt_pool, reduce="mean")
-
-    assert reference_losses == []
-    assert chunked_losses == []
-    torch.testing.assert_close(chunked_logits, reference_logits)
-    assert reference.graph_learner.context_batch_sizes == [2]
-    assert chunked.graph_learner.context_batch_sizes == [2]
-    assert [tuple(call["features"].shape) for call in aligners[1].calls] == [
-        (1, 1, 1, 2),
-    ] * 36
-
-
-def test_heterograph_feature_attention_chunks_inner_contexts_when_graph_batch_is_full(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    aligners = _patch_classifier_dependencies(monkeypatch, output_dim=4)
-    monkeypatch.setattr(
-        dagformer_adapter,
-        "StructuralHeterographDAGformerClassifier",
-        _FullContextHeterographLearner,
+    reference_logits, reference_losses = reference.forward_prompt_pool(
+        prompt_pool, reduce="mean"
     )
-    prompt_pool = _with_two_valid_contexts(_multi_edge_raw_prompt_pool())
-    reference = FeatureAttentionHeterographClassifier(
-        input_dim=_TEST_RAW_INPUT_DIM,
-        feature_creation=FEATURE_CREATION_RAW,
-        aligner_config=FeatureAttentionConfig(output_dim=4, max_batch_size=None),
+    chunked_logits, chunked_losses = chunked.forward_prompt_pool(
+        prompt_pool, reduce="mean"
     )
-    chunked = FeatureAttentionHeterographClassifier(
-        input_dim=_TEST_RAW_INPUT_DIM,
-        feature_creation=FEATURE_CREATION_RAW,
-        aligner_config=FeatureAttentionConfig(output_dim=4, max_batch_size=1),
-    )
-    with torch.no_grad():
-        reference.feature_role_embeddings.weight.zero_()
-        chunked.feature_role_embeddings.weight.zero_()
-    reference.train()
-    chunked.train()
-
-    reference_logits, reference_losses = reference.forward_prompt_pool(prompt_pool, reduce="mean")
-    chunked_logits, chunked_losses = chunked.forward_prompt_pool(prompt_pool, reduce="mean")
 
     assert reference_losses == []
     assert chunked_losses == []
@@ -5113,7 +3689,9 @@ def test_line_graph_feature_attention_training_backward_reaches_payload_and_embe
 ) -> None:
     aligners: list[_GradientContextAligner] = []
 
-    def _make_gradient_aligner(config: FeatureAttentionConfig) -> _GradientContextAligner:
+    def _make_gradient_aligner(
+        config: FeatureAttentionConfig,
+    ) -> _GradientContextAligner:
         aligner = _GradientContextAligner(
             output_dim=4,
             max_batch_size=config.max_batch_size,
@@ -5121,7 +3699,9 @@ def test_line_graph_feature_attention_training_backward_reaches_payload_and_embe
         aligners.append(aligner)
         return aligner
 
-    monkeypatch.setattr(feature_attention_adapter, "_make_aligner", _make_gradient_aligner)
+    monkeypatch.setattr(
+        feature_attention_adapter, "_make_aligner", _make_gradient_aligner
+    )
     monkeypatch.setattr(
         dagformer_adapter,
         "DAGformerLineGraphClassifier",
@@ -5193,107 +3773,9 @@ def test_line_graph_feature_attention_training_backward_reaches_payload_and_embe
     torch.testing.assert_close(aligners[1].scale.grad, aligners[0].scale.grad)
 
 
-def test_heterograph_feature_attention_training_backward_reaches_payload_and_embeddings(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    aligners: list[_GradientContextAligner] = []
-
-    def _make_gradient_aligner(config: FeatureAttentionConfig) -> _GradientContextAligner:
-        aligner = _GradientContextAligner(
-            output_dim=4,
-            max_batch_size=config.max_batch_size,
-        )
-        aligners.append(aligner)
-        return aligner
-
-    monkeypatch.setattr(feature_attention_adapter, "_make_aligner", _make_gradient_aligner)
-    monkeypatch.setattr(
-        dagformer_adapter,
-        "StructuralHeterographDAGformerClassifier",
-        _FullContextGradientHeterographLearner,
-    )
-    base_pool = _with_two_valid_contexts(_multi_edge_raw_prompt_pool())
-    base_payload = base_pool.group_payloads[0]
-    reference_payload = replace(
-        base_payload,
-        source_clean=base_payload.source_clean.clone().requires_grad_(True),
-        source_corrupt=base_payload.source_corrupt.clone().requires_grad_(True),
-        dest_grad=base_payload.dest_grad.clone().requires_grad_(True),
-        source_grad=base_payload.source_grad.clone().requires_grad_(True),
-        dest_clean=base_payload.dest_clean.clone().requires_grad_(True),
-        dest_corrupt=base_payload.dest_corrupt.clone().requires_grad_(True),
-    )
-    chunked_payload = replace(
-        base_payload,
-        source_clean=base_payload.source_clean.clone().requires_grad_(True),
-        source_corrupt=base_payload.source_corrupt.clone().requires_grad_(True),
-        dest_grad=base_payload.dest_grad.clone().requires_grad_(True),
-        source_grad=base_payload.source_grad.clone().requires_grad_(True),
-        dest_clean=base_payload.dest_clean.clone().requires_grad_(True),
-        dest_corrupt=base_payload.dest_corrupt.clone().requires_grad_(True),
-    )
-    reference_pool = replace(base_pool, group_payloads=(reference_payload,))
-    chunked_pool = replace(base_pool, group_payloads=(chunked_payload,))
-    reference = FeatureAttentionHeterographClassifier(
-        input_dim=_TEST_RAW_INPUT_DIM,
-        feature_creation=FEATURE_CREATION_RAW,
-        aligner_config=FeatureAttentionConfig(output_dim=4, max_batch_size=None),
-    )
-    chunked = FeatureAttentionHeterographClassifier(
-        input_dim=_TEST_RAW_INPUT_DIM,
-        feature_creation=FEATURE_CREATION_RAW,
-        aligner_config=FeatureAttentionConfig(output_dim=4, max_batch_size=1),
-    )
-    chunked.load_state_dict(reference.state_dict())
-    reference.train()
-    chunked.train()
-
-    reference_logits, reference_losses = reference.forward_prompt_pool(
-        reference_pool,
-        reduce="mean",
-    )
-    chunked_logits, chunked_losses = chunked.forward_prompt_pool(
-        chunked_pool,
-        reduce="mean",
-    )
-    reference_logits.square().sum().backward()
-    chunked_logits.square().sum().backward()
-
-    assert reference_losses == []
-    assert chunked_losses == []
-    torch.testing.assert_close(chunked_logits, reference_logits)
-    assert reference.graph_learner.context_batch_sizes == [2]
-    assert chunked.graph_learner.context_batch_sizes == [2]
-    for attr in (
-        "source_clean",
-        "source_corrupt",
-        "dest_grad",
-        "source_grad",
-        "dest_clean",
-        "dest_corrupt",
-    ):
-        reference_grad = getattr(reference_payload, attr).grad
-        chunked_grad = getattr(chunked_payload, attr).grad
-        assert reference_grad is not None
-        assert chunked_grad is not None
-        assert float(reference_grad.abs().sum().item()) > 0.0
-        torch.testing.assert_close(chunked_grad, reference_grad)
-    assert reference.feature_role_embeddings.weight.grad is not None
-    assert chunked.feature_role_embeddings.weight.grad is not None
-    assert float(reference.feature_role_embeddings.weight.grad.abs().sum().item()) > 0.0
-    torch.testing.assert_close(
-        chunked.feature_role_embeddings.weight.grad,
-        reference.feature_role_embeddings.weight.grad,
-    )
-    assert aligners[0].scale.grad is not None
-    assert aligners[1].scale.grad is not None
-    assert float(aligners[0].scale.grad.abs().item()) > 0.0
-    torch.testing.assert_close(aligners[1].scale.grad, aligners[0].scale.grad)
-
-
 def test_context_feature_alignment_ignores_nonfinite_masked_positions() -> None:
     class _ValidOnlyAligner(nn.Module):
-        config = SimpleNamespace(input_dim=2, max_batch_size=8)
+        config = SimpleNamespace(output_dim=2, max_batch_size=8)
 
         def align_context_feature_tensor(
             self,
@@ -5302,9 +3784,11 @@ def test_context_feature_alignment_ignores_nonfinite_masked_positions() -> None:
             position_mask: torch.Tensor,
             feature_embeddings: torch.Tensor | None = None,
             feature_embedding_chunker=None,
-            feature_embedding_requires_grad: bool = False,
         ) -> torch.Tensor:
-            del feature_embeddings, feature_embedding_chunker, feature_embedding_requires_grad
+            del (
+                feature_embeddings,
+                feature_embedding_chunker,
+            )
             assert torch.isfinite(features[position_mask]).all()
             return torch.zeros(
                 *features.shape[:-1],
@@ -5332,33 +3816,6 @@ def test_context_feature_alignment_ignores_nonfinite_masked_positions() -> None:
     )
 
     assert torch.equal(aligned, torch.zeros(1, 2, 1, 2))
-
-
-def test_context_feature_alignment_suppresses_repeated_mark_when_aggregated(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class _AggregatingAligner(_CaptureContextAligner):
-        def eval_feature_attention_observation_enabled(self) -> bool:
-            return True
-
-    features = torch.tensor([[[[1.0, 2.0]]]], dtype=torch.float32)
-    position_mask = torch.tensor([[True]], dtype=torch.bool)
-    monkeypatch.setattr(
-        feature_attention_adapter,
-        "profile_mark",
-        lambda *_args, **_kwargs: pytest.fail(
-            "aggregate evaluation mode must suppress the repeated alignment mark"
-        ),
-    )
-
-    aligned = feature_attention_adapter._align_context_features(
-        _AggregatingAligner(output_dim=2),
-        features,
-        position_mask=position_mask,
-        tag="test feature attention",
-    )
-
-    assert tuple(aligned.shape) == (1, 1, 1, 2)
 
 
 def test_context_feature_alignment_delegates_bounded_finite_scalar_check(

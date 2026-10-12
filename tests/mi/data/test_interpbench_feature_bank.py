@@ -6,13 +6,15 @@ import pytest
 import torch
 
 from mi.data.feature_bank import (
+    GROUPED_EDGE_COMPONENT_STATES_COMPLETE_ROLES_PAYLOAD_FORMAT,
     FeatureBankLayout,
     FeatureBankPool,
-    GROUPED_EDGE_COMPONENT_STATES_COMPLETE_ROLES_PAYLOAD_FORMAT,
     load_feature_bank_manifest,
 )
-from mi.data.benchmark_statistics import load_graph_statistics_sidecar
-from mi.data.interpbench_case_adapter import InterpBenchBehaviorPool, InterpBenchPromptPool
+from mi.data.interpbench_case_adapter import (
+    InterpBenchBehaviorPool,
+    InterpBenchPromptPool,
+)
 from mi.data.interpbench_feature_bank import (
     _validate_rebuilt_raw_graph_matches_cached,
     build_autocircuit_raw_graph_payload,
@@ -20,7 +22,10 @@ from mi.data.interpbench_feature_bank import (
     materialize_interpbench_case_feature_bank,
     materialize_prompt_pool_payload,
 )
-from mi.graphs.edge_payload import grouped_edge_payload_keys, grouped_edge_position_mask_key
+from mi.graphs.edge_payload import (
+    grouped_edge_payload_keys,
+    grouped_edge_position_mask_key,
+)
 from mi.graphs.raw_graph_artifact import coerce_raw_graph_artifact
 
 
@@ -44,7 +49,10 @@ def test_materialize_prompt_pool_payload_concatenates_batches():
             clean_node = torch.full((size, 2, 3), float(batch.batch_id + 1))
             corrupt_node = torch.full((size, 2, 3), float(batch.batch_id + 2))
             grad_node = torch.full((size, 2, 2), float(batch.batch_id + 3))
-            from mi.graphs.component_space_features import ComponentEdgeFeatures, DenseComponentNodeState
+            from mi.graphs.component_space_features import (
+                ComponentEdgeFeatures,
+                DenseComponentNodeState,
+            )
 
             return ComponentEdgeFeatures(
                 clean_by_node=[DenseComponentNodeState(clean_node), None],
@@ -114,7 +122,10 @@ def test_materialize_prompt_pool_payload_requires_complete_roles_when_requested(
         patch_model = SimpleNamespace(wrapped_model=SimpleNamespace())
 
         def extract_batch(self, batch):
-            from mi.graphs.component_space_features import ComponentEdgeFeatures, DenseComponentNodeState
+            from mi.graphs.component_space_features import (
+                ComponentEdgeFeatures,
+                DenseComponentNodeState,
+            )
 
             return ComponentEdgeFeatures(
                 clean_by_node=[
@@ -155,7 +166,7 @@ def test_materialize_prompt_pool_payload_requires_complete_roles_when_requested(
         ],
     }
 
-    with pytest.raises(ValueError, match="missing complete-role grouped tensors"):
+    with pytest.raises(ValueError, match="missing grouped tensors"):
         materialize_prompt_pool_payload(
             prompt_pool,
             pool=FeatureBankPool.TRAIN_SUPPORT,
@@ -213,7 +224,9 @@ def test_validate_rebuilt_raw_graph_matches_cached_rejects_stale_graph():
         ],
     }
 
-    with pytest.raises(ValueError, match="does not match the cached raw graph"):
+    with pytest.raises(
+        ValueError, match="does not match the graph in the feature bank"
+    ):
         _validate_rebuilt_raw_graph_matches_cached(
             case_id="demo",
             expected_raw_graph=cached,
@@ -333,7 +346,9 @@ def test_materialize_behavior_pool_payload_keeps_baseline_outputs():
     assert torch.equal(payload["baseline_outputs"], behavior_pool.baseline_outputs)
 
 
-def test_materialize_prompt_pool_payload_keeps_static_group_metadata_unbatched(monkeypatch):
+def test_materialize_prompt_pool_payload_keeps_static_group_metadata_unbatched(
+    monkeypatch,
+):
     prompt_pool = InterpBenchPromptPool(
         clean_inputs=torch.arange(12).reshape(3, 4),
         corrupt_inputs=torch.arange(12, 24).reshape(3, 4),
@@ -362,11 +377,21 @@ def test_materialize_prompt_pool_payload_keeps_static_group_metadata_unbatched(m
     def _fake_build_grouped_edge_dynamic_payload(_raw_graph, batch_features):
         batch_size = int(batch_features.position_mask.shape[0])
         return {
-            grouped_edge_position_mask_key(): torch.ones(batch_size, 4, dtype=torch.bool),
-            keys["edge_source_state_indices"]: torch.tensor([0, 1, 0, 1], dtype=torch.long),
-            keys["edge_dest_state_indices"]: torch.tensor([0, 0, 1, 1], dtype=torch.long),
-            keys["source_clean_token_ids"]: torch.arange(batch_size * 4, dtype=torch.long).reshape(batch_size, 4),
-            keys["source_corrupt_token_ids"]: torch.arange(batch_size * 4, batch_size * 8, dtype=torch.long).reshape(batch_size, 4),
+            grouped_edge_position_mask_key(): torch.ones(
+                batch_size, 4, dtype=torch.bool
+            ),
+            keys["edge_source_state_indices"]: torch.tensor(
+                [0, 1, 0, 1], dtype=torch.long
+            ),
+            keys["edge_dest_state_indices"]: torch.tensor(
+                [0, 0, 1, 1], dtype=torch.long
+            ),
+            keys["source_clean_token_ids"]: torch.arange(
+                batch_size * 4, dtype=torch.long
+            ).reshape(batch_size, 4),
+            keys["source_corrupt_token_ids"]: torch.arange(
+                batch_size * 4, batch_size * 8, dtype=torch.long
+            ).reshape(batch_size, 4),
             keys["source_vocab_size"]: torch.tensor(17, dtype=torch.long),
             keys["source_pos_size"]: torch.tensor(4, dtype=torch.long),
             keys["dest_grad"]: torch.ones(batch_size, 1, 4, 3, dtype=torch.float32),
@@ -412,8 +437,12 @@ def test_prompt_pool_dataloader_clamps_batch_size_to_pool_size():
 
 
 def test_build_autocircuit_raw_graph_payload_keeps_exact_operator_factors(monkeypatch):
-    src = SimpleNamespace(module_name="blocks.0.attn.hook_result", head_idx=1, name="A0.1")
-    dst = SimpleNamespace(module_name="blocks.1.hook_q_input", head_idx=1, name="A1.1.Q")
+    src = SimpleNamespace(
+        module_name="blocks.0.attn.hook_result", head_idx=1, name="A0.1"
+    )
+    dst = SimpleNamespace(
+        module_name="blocks.1.hook_q_input", head_idx=1, name="A1.1.Q"
+    )
     edge = SimpleNamespace(src=src, dest=dst, seq_idx=3)
     graph_data = SimpleNamespace(
         idx_to_edge={0: edge},
@@ -441,7 +470,9 @@ def test_build_autocircuit_raw_graph_payload_keeps_exact_operator_factors(monkey
         graph_data=graph_data,
     )
 
-    assert torch.equal(payload["edge_index"], torch.tensor([[2], [5]], dtype=torch.long))
+    assert torch.equal(
+        payload["edge_index"], torch.tensor([[2], [5]], dtype=torch.long)
+    )
     assert torch.equal(payload["ground_truth_mask"], torch.tensor([1.0]))
     assert payload["edge_records"][0]["src_idx"] == 2
     assert payload["edge_records"][0]["dst_idx"] == 5
@@ -450,12 +481,17 @@ def test_build_autocircuit_raw_graph_payload_keeps_exact_operator_factors(monkey
     assert payload["edge_records"][0]["read_matrix"].shape == (3, 4)
 
 
-def test_materialize_interpbench_case_feature_bank_writes_manifest_and_shards(tmp_path, monkeypatch):
+def test_materialize_interpbench_case_feature_bank_writes_manifest_and_shards(
+    tmp_path, monkeypatch
+):
     class FakeExtractor:
         patch_model = SimpleNamespace(wrapped_model=SimpleNamespace())
 
         def extract_batch(self, batch):
-            from mi.graphs.component_space_features import ComponentEdgeFeatures, DenseComponentNodeState
+            from mi.graphs.component_space_features import (
+                ComponentEdgeFeatures,
+                DenseComponentNodeState,
+            )
 
             return ComponentEdgeFeatures(
                 clean_by_node=[
@@ -476,7 +512,9 @@ def test_materialize_interpbench_case_feature_bank_writes_manifest_and_shards(tm
     def make_prompt_pool(num_examples: int) -> InterpBenchPromptPool:
         return InterpBenchPromptPool(
             clean_inputs=torch.arange(num_examples * 4).reshape(num_examples, 4),
-            corrupt_inputs=torch.arange(num_examples * 4, num_examples * 8).reshape(num_examples, 4),
+            corrupt_inputs=torch.arange(num_examples * 4, num_examples * 8).reshape(
+                num_examples, 4
+            ),
             answers=torch.zeros(num_examples, 1),
             wrong_answers=torch.ones(num_examples, 1),
             prompt_dataloader=[SimpleNamespace(size=num_examples)],
@@ -511,13 +549,20 @@ def test_materialize_interpbench_case_feature_bank_writes_manifest_and_shards(tm
 
     monkeypatch.setattr(
         "mi.data.interpbench_feature_bank.load_interpbench_task",
-        lambda case_id, device: SimpleNamespace(case_id=case_id, model=SimpleNamespace()),
+        lambda case_id, device: SimpleNamespace(
+            case_id=case_id, model=SimpleNamespace()
+        ),
     )
     monkeypatch.setattr(
         "mi.data.interpbench_feature_bank.build_interpbench_training_label_graph",
-        lambda task, device: (SimpleNamespace(wrapped_model=SimpleNamespace()), {"edge"}),
+        lambda task, device: (
+            SimpleNamespace(wrapped_model=SimpleNamespace()),
+            {"edge"},
+        ),
     )
-    monkeypatch.setattr("mi.data.interpbench_feature_bank.CircuitGraphBuilder", FakeBuilder)
+    monkeypatch.setattr(
+        "mi.data.interpbench_feature_bank.CircuitGraphBuilder", FakeBuilder
+    )
     monkeypatch.setattr(
         "mi.data.interpbench_feature_bank.build_interpbench_example_pools",
         lambda *args, **kwargs: fake_pools,
@@ -570,11 +615,6 @@ def test_materialize_interpbench_case_feature_bank_writes_manifest_and_shards(tm
     loaded = load_feature_bank_manifest(layout, "interpbench", "42")
 
     assert manifest == loaded
-    sidecar = load_graph_statistics_sidecar(layout, loaded)
-    assert sidecar is not None
-    assert sidecar.raw_circuit.node_count == 2
-    assert sidecar.raw_circuit.edge_count == 1
-    assert sidecar.ground_truth.edge_count == 1
     assert loaded.metadata["case_name"] == "sort"
     assert loaded.metadata["metric_name"] == "kl"
     assert (
@@ -589,6 +629,24 @@ def test_materialize_interpbench_case_feature_bank_writes_manifest_and_shards(tm
     assert loaded.metadata["path_axis_kind"] == "singleton"
     assert loaded.metadata["path_schedule_kind"] == "single_point"
     assert loaded.metadata["path_schedule_steps"] == 1
+    assert (
+        loaded.metadata["ground_truth_provenance"]
+        == "official_interpbench_get_gt_circuit"
+    )
+    assert (
+        loaded.metadata["ground_truth_format"]
+        == "official_promoted_labels_duplicated_to_raw_constituents"
+    )
+    assert (
+        loaded.metadata["ground_truth_reference"]
+        == "circuits_benchmark.utils.iit._acdc_utils.get_gt_circuit"
+    )
+    assert (
+        loaded.metadata["ground_truth_evaluation"] == "interpbench_promoted_head_auroc"
+    )
+    assert (
+        loaded.metadata["officially_dropped_raw_edges"] == "excluded_from_supervision"
+    )
     assert loaded.shard_for(FeatureBankPool.TRAIN_QUERY).example_count == 2
     assert (tmp_path / "interpbench" / "42" / "graph.pt").exists()
     assert (tmp_path / "interpbench" / "42" / "train_support.pt").exists()
@@ -610,12 +668,16 @@ def test_materialize_interpbench_case_feature_bank_rejects_retired_version_befor
     monkeypatch,
 ):
     def fail_load(*args, **kwargs):
-        raise AssertionError("retired feature versions must fail before task loading")
+        raise AssertionError(
+            "Unsupported feature versions must fail before the case loads."
+        )
 
-    monkeypatch.setattr("mi.data.interpbench_feature_bank.load_interpbench_task", fail_load)
+    monkeypatch.setattr(
+        "mi.data.interpbench_feature_bank.load_interpbench_task", fail_load
+    )
 
     layout = FeatureBankLayout(tmp_path)
-    with pytest.raises(ValueError, match="Retired feature_version"):
+    with pytest.raises(ValueError, match="Unsupported feature_version"):
         materialize_interpbench_case_feature_bank(
             "42",
             layout=layout,

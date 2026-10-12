@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import torch
 
 from mi.graphs.raw_graph_artifact import RawGraphArtifact, RawGraphEdgeRecord
+from mi.importance.differentiable_masking import flatten_output_logits
 from mi.importance.pg_explainer import data
 
 
@@ -38,6 +39,14 @@ def _raw_graph(num_edges: int = 2) -> RawGraphArtifact:
     )
 
 
+def _official_context(patch_model, graph_data, raw_graph):
+    return SimpleNamespace(
+        patch_model=patch_model,
+        graph_data=graph_data,
+        raw_graph=raw_graph,
+    )
+
+
 def test_load_case_uses_official_sp_request_and_first_1000(monkeypatch):
     patch_model = torch.nn.Linear(2, 2)
     graph_data = SimpleNamespace(num_edges=2)
@@ -51,26 +60,12 @@ def test_load_case_uses_official_sp_request_and_first_1000(monkeypatch):
     monkeypatch.setattr(data, "load_interpbench_task", lambda case_id, device: "task")
     monkeypatch.setattr(
         data,
-        "build_interpbench_training_label_graph",
-        lambda task, device: (patch_model, {"edge"}),
-    )
-
-    class Builder:
-        def build(self, model, ground_truth_edges):
-            assert model is patch_model
-            assert ground_truth_edges == {"edge"}
-            return graph_data
-
-    monkeypatch.setattr(data, "CircuitGraphBuilder", Builder)
-    monkeypatch.setattr(
-        data,
-        "build_autocircuit_raw_graph_payload",
-        lambda **kwargs: {"raw_graph": "payload"},
-    )
-    monkeypatch.setattr(
-        data,
-        "coerce_raw_graph_artifact",
-        lambda payload: _raw_graph(),
+        "_build_interpbench_case_graph_context",
+        lambda case_id, *, task, device: _official_context(
+            patch_model,
+            graph_data,
+            _raw_graph(),
+        ),
     )
 
     def build_pool(task, **kwargs):
@@ -106,23 +101,12 @@ def test_load_case_uses_all_of_a_small_finite_official_population(monkeypatch):
     monkeypatch.setattr(data, "load_interpbench_task", lambda case_id, device: "task")
     monkeypatch.setattr(
         data,
-        "build_interpbench_training_label_graph",
-        lambda task, device: (patch_model, set()),
-    )
-    monkeypatch.setattr(
-        data,
-        "CircuitGraphBuilder",
-        lambda: SimpleNamespace(build=lambda *args, **kwargs: graph_data),
-    )
-    monkeypatch.setattr(
-        data,
-        "build_autocircuit_raw_graph_payload",
-        lambda **kwargs: {"raw_graph": "payload"},
-    )
-    monkeypatch.setattr(
-        data,
-        "coerce_raw_graph_artifact",
-        lambda payload: _raw_graph(),
+        "_build_interpbench_case_graph_context",
+        lambda case_id, *, task, device: _official_context(
+            patch_model,
+            graph_data,
+            _raw_graph(),
+        ),
     )
     monkeypatch.setattr(
         data,
@@ -162,7 +146,7 @@ def test_static_operator_features_preserve_complete_edge_order():
 
 def test_output_slice_is_flattened_to_valid_pg_rows():
     logits = torch.arange(2 * 3 * 4, dtype=torch.float32).reshape(2, 3, 4)
-    flattened = data._flatten_output_logits(
+    flattened = flatten_output_logits(
         logits,
         output_slice=(slice(None), slice(1, None)),
     )
@@ -172,7 +156,7 @@ def test_output_slice_is_flattened_to_valid_pg_rows():
 
 def test_scalar_output_slice_is_retained_for_regression_faithfulness():
     logits = torch.arange(2 * 3, dtype=torch.float32).reshape(2, 3, 1)
-    flattened = data._flatten_output_logits(
+    flattened = flatten_output_logits(
         logits,
         output_slice=(slice(None), slice(1, None)),
     )

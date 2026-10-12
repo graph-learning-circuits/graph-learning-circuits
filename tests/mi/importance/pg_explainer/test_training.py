@@ -5,8 +5,8 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("torch_geometric")
 
-from mi.importance.pg_explainer.config import PGExplainerConfig  # noqa: E402
-from mi.importance.pg_explainer.training import (  # noqa: E402
+from mi.importance.pg_explainer.config import PGExplainerConfig
+from mi.importance.pg_explainer.training import (
     PGTrainingBatch,
     fit_target_local_pgexplainer,
 )

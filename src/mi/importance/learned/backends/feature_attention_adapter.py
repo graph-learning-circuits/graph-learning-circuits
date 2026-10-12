@@ -1,27 +1,30 @@
-"""Feature-attention adapters built on the official TabPFN transformer."""
+"""Encode raw circuit features with TabPFN feature attention for the GCL graph learners."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
-from weakref import ReferenceType, ref as weakref_ref
+from weakref import ReferenceType
+from weakref import ref as weakref_ref
 
 import torch
 from torch import Tensor, nn
 
-from mi.data.line_graph_feature_bank import DensePromptPool, RawPromptPool
+from mi.data.feature_bank_dataset import RawPromptPool
 from mi.graphs.component_graph import build_component_graph
-from mi.graphs.edge_payload import EdgeShapeGroupPayload, build_token_position_source_coefficients
+from mi.graphs.edge_payload import (
+    EdgeShapeGroupPayload,
+    build_token_position_source_coefficients,
+)
+from mi.graphs.line_graph import build_directed_line_graph
 from mi.graphs.raw_graph_artifact import RawGraphArtifact
-from mi.graphs.structural_heterograph import build_structural_heterograph
 from mi.importance.learned.backends.tabpfn_adapter import (
-    TabPFNFeatureAligner,
-    TabPFNFeatureAlignerConfig,
     _TABPFN_1D_FEATURE_ATTENTION_SCORE_ELEMENT_BUDGET,
+    FeatureAttentionConfig,
+    TabPFNFeatureAligner,
     _resolve_1d_feature_attention_item_batch_plan,
 )
 from mi.importance.modular_pipeline import FEATURE_CREATION_RAW
-from mi.utils.memory_profile import profile_mark, profiled_stage
 
 _ROLE_CLEAN = 0
 _ROLE_CORRUPT = 1
@@ -38,89 +41,6 @@ _RAW_FEATURE_ROLE_IDS = (
     _ROLE_W_CORRUPT,
     _ROLE_WT_GRAD,
 )
-_COMPONENT_NODE_FEATURE_ROLE_IDS = (
-    _ROLE_CLEAN,
-    _ROLE_CORRUPT,
-    _ROLE_GRAD,
-)
-_RAW_FEATURE_ROLE_NAMES = {
-    _ROLE_CLEAN: "clean",
-    _ROLE_CORRUPT: "corrupt",
-    _ROLE_GRAD: "grad",
-    _ROLE_W_CLEAN: "w_clean",
-    _ROLE_W_CORRUPT: "w_corrupt",
-    _ROLE_WT_GRAD: "wt_grad",
-}
-_FEATURE_ROLE_NAMES = dict(_RAW_FEATURE_ROLE_NAMES)
-
-
-@dataclass(frozen=True)
-class FeatureAttentionConfig:
-    """Configuration for the TabPFN-backed feature-attention adapter."""
-
-    output_dim: int
-    num_layers: int = 1
-    num_heads: int | None = None
-    features_per_group: int = 1
-    feature_positional_embedding: str | None = "subspace"
-    max_batch_size: int | None = 8
-    max_feature_axis_attention_score_elements: int = (
-        _TABPFN_1D_FEATURE_ATTENTION_SCORE_ELEMENT_BUDGET
-    )
-    train_upstream: bool = True
-
-    def __post_init__(self) -> None:
-        if int(self.output_dim) <= 0:
-            raise ValueError("FeatureAttentionConfig.output_dim must be positive.")
-        if int(self.num_layers) <= 0:
-            raise ValueError("FeatureAttentionConfig.num_layers must be positive.")
-        if int(self.features_per_group) <= 0:
-            raise ValueError("FeatureAttentionConfig.features_per_group must be positive.")
-        if int(self.features_per_group) != 1:
-            raise ValueError(
-                "FeatureAttentionConfig.features_per_group must be 1 for maintained "
-                "feature attention so each scalar coordinate is one TabPFN feature token."
-            )
-        if self.max_batch_size is not None and int(self.max_batch_size) <= 0:
-            raise ValueError("FeatureAttentionConfig.max_batch_size must be positive.")
-        if int(self.max_feature_axis_attention_score_elements) <= 0:
-            raise ValueError(
-                "FeatureAttentionConfig.max_feature_axis_attention_score_elements "
-                "must be positive."
-            )
-        if self.num_heads is not None:
-            if int(self.num_heads) <= 0:
-                raise ValueError("FeatureAttentionConfig.num_heads must be positive.")
-            if int(self.output_dim) % int(self.num_heads) != 0:
-                raise ValueError("FeatureAttentionConfig.output_dim must be divisible by num_heads.")
-        if self.feature_positional_embedding is None:
-            raise ValueError(
-                "FeatureAttentionConfig.feature_positional_embedding must be enabled for "
-                "maintained feature attention so graph-coordinate identities are preserved."
-            )
-        if self.feature_positional_embedding == "learned":
-            raise ValueError(
-                "FeatureAttentionConfig.feature_positional_embedding='learned' is not supported "
-                "with graph-coordinate feature ids; use subspace, normal_rand_vec, or uni_rand_vec."
-            )
-
-    def to_tabpfn_config(self) -> TabPFNFeatureAlignerConfig:
-        """Convert to the official TabPFN wrapper config."""
-        return TabPFNFeatureAlignerConfig(
-            input_dim=int(self.output_dim),
-            num_layers=int(self.num_layers),
-            num_heads=None if self.num_heads is None else int(self.num_heads),
-            features_per_group=int(self.features_per_group),
-            feature_positional_embedding=self.feature_positional_embedding,
-            max_batch_size=self.max_batch_size,
-            max_feature_axis_attention_score_elements=(
-                int(self.max_feature_axis_attention_score_elements)
-            ),
-            recompute_layer=True,
-            recompute_attn=False,
-            train_upstream=bool(self.train_upstream),
-            train_output_residual=False,
-        )
 
 
 @dataclass(frozen=True)
@@ -146,7 +66,7 @@ class _AlignedRawGraphFeatures:
 
 @dataclass(frozen=True)
 class _RawOperatorFactorBatch:
-    """One ownership-checked device view of immutable raw operator factors."""
+    """Stacked write and read matrices of one edge group on the compute device."""
 
     cache_owner_ref: ReferenceType[RawPromptPool] | None
     raw_graph: RawGraphArtifact
@@ -162,9 +82,9 @@ class _RawOperatorFactorBatch:
 
 def _role_slot_dim(role_dim: int, slot_role_ids: Sequence[int]) -> int:
     if int(role_dim) <= 0:
-        raise ValueError("Feature-attention role_dim must be positive.")
+        raise ValueError("Feature attention role_dim must be positive.")
     if not slot_role_ids:
-        raise ValueError("Feature-attention role slots must not be empty.")
+        raise ValueError("Feature attention role slots must not be empty.")
     return len(tuple(slot_role_ids)) * int(role_dim)
 
 
@@ -179,7 +99,7 @@ def _role_slot_slice(
         slot_index = role_slots.index(int(role_id))
     except ValueError as exc:
         raise ValueError(
-            f"Feature-attention role id {int(role_id)} is not in output slots {role_slots}."
+            f"Feature attention role id {int(role_id)} is not in the output slots {role_slots}."
         ) from exc
     start = int(slot_index) * int(role_dim)
     return slice(start, start + int(role_dim))
@@ -191,17 +111,20 @@ def _infer_role_slot_config(
     aligner_config: FeatureAttentionConfig | None,
     slot_role_ids: Sequence[int],
 ) -> tuple[FeatureAttentionConfig, int]:
-    """Resolve the per-role TabPFN width and validate the graph-facing width."""
+    """Return the feature attention settings and the graph input width.
+
+    The graph input width must equal the per-role width times the number of feature roles.
+    """
     final_input_dim = int(input_dim)
     if final_input_dim <= 0:
-        raise ValueError("Feature-attention graph input_dim must be positive.")
+        raise ValueError("Feature attention graph input_dim must be positive.")
     slot_count = len(tuple(slot_role_ids))
     if slot_count <= 0:
-        raise ValueError("Feature-attention role slots must not be empty.")
+        raise ValueError("Feature attention role slots must not be empty.")
     if aligner_config is None:
         if final_input_dim % slot_count != 0:
             raise ValueError(
-                "Feature-attention graph input_dim must be divisible by the number of "
+                "Feature attention graph input_dim must be divisible by the number of "
                 f"role slots when aligner_config is omitted: {final_input_dim} % "
                 f"{slot_count} != 0."
             )
@@ -211,7 +134,7 @@ def _infer_role_slot_config(
     derived_input_dim = _role_slot_dim(int(config.output_dim), slot_role_ids)
     if derived_input_dim != final_input_dim:
         raise ValueError(
-            "Feature-attention graph input_dim must match role_dim * role-slot count, "
+            "Feature attention graph input_dim must equal role_dim times the number of role slots, "
             f"got input_dim={final_input_dim}, role_dim={int(config.output_dim)}, "
             f"role_slots={slot_count}, derived={derived_input_dim}."
         )
@@ -224,22 +147,14 @@ def _line_graph_slot_role_ids(feature_creation: str) -> tuple[int, ...]:
     raise ValueError(f"Unsupported feature_creation {feature_creation!r}.")
 
 
-def _heterograph_slot_role_ids(feature_creation: str) -> tuple[int, ...]:
-    if feature_creation == FEATURE_CREATION_RAW:
-        return _RAW_FEATURE_ROLE_IDS
-    raise ValueError("Component-edge incidence feature attention requires raw features.")
-
-
 def _component_graph_slot_role_ids(feature_creation: str) -> tuple[int, ...]:
     if feature_creation == FEATURE_CREATION_RAW:
-        return _COMPONENT_NODE_FEATURE_ROLE_IDS
-    raise ValueError(
-        "Original component-graph feature attention requires raw node features."
-    )
+        return (_ROLE_CLEAN, _ROLE_CORRUPT, _ROLE_GRAD)
+    raise ValueError("Feature attention on the component graph requires raw features.")
 
 
 def _make_aligner(config: FeatureAttentionConfig) -> TabPFNFeatureAligner:
-    return TabPFNFeatureAligner(config=config.to_tabpfn_config())
+    return TabPFNFeatureAligner(config=config)
 
 
 def _raw_graph_from_prompt_pool(prompt_pool: RawPromptPool) -> RawGraphArtifact:
@@ -247,7 +162,10 @@ def _raw_graph_from_prompt_pool(prompt_pool: RawPromptPool) -> RawGraphArtifact:
 
 
 def _line_graph_from_prompt_pool(prompt_pool: RawPromptPool):
-    return prompt_pool.line_graph
+    return build_directed_line_graph(
+        prompt_pool.raw_graph,
+        graph_connectivity=prompt_pool.graph_connectivity,
+    )
 
 
 def _node_coordinate_widths(raw_graph: RawGraphArtifact) -> dict[int, int]:
@@ -269,7 +187,9 @@ def _node_coordinate_widths(raw_graph: RawGraphArtifact) -> dict[int, int]:
     return widths
 
 
-def _node_coordinate_offsets(raw_graph: RawGraphArtifact) -> tuple[dict[int, int], dict[int, int]]:
+def _node_coordinate_offsets(
+    raw_graph: RawGraphArtifact,
+) -> tuple[dict[int, int], dict[int, int]]:
     widths = _node_coordinate_widths(raw_graph)
     offsets: dict[int, int] = {}
     cursor = 0
@@ -292,13 +212,15 @@ def _coordinate_ids_for_node(
     width = int(widths.get(int(node_idx), 0))
     if width <= 0 or int(node_idx) not in offsets:
         raise ValueError(f"Original graph node {node_idx} has no coordinate width.")
-    return torch.arange(width, dtype=torch.long, device=device) + int(offsets[int(node_idx)])
+    return torch.arange(width, dtype=torch.long, device=device) + int(
+        offsets[int(node_idx)]
+    )
 
 
 def _cpu_long_values(values: Tensor, *, name: str) -> tuple[int, ...]:
-    """Read immutable integer metadata without an accelerator-to-host transfer."""
+    """Return the values of a one-dimensional CPU ``torch.long`` tensor as a tuple."""
     if values.device.type != "cpu":
-        raise ValueError(f"{name} must remain in CPU metadata storage.")
+        raise ValueError(f"{name} must be on the CPU.")
     if values.dtype != torch.long:
         raise ValueError(f"{name} must use torch.long dtype.")
     if values.ndim != 1:
@@ -320,12 +242,18 @@ def _validate_group_payload_edge_cover(
         )
     num_edges = int(raw_graph.num_edges)
     counts = torch.zeros(num_edges, dtype=torch.long)
-    invalid = sorted(edge_idx for edge_idx in edge_indices if edge_idx < 0 or edge_idx >= num_edges)
+    invalid = sorted(
+        edge_idx for edge_idx in edge_indices if edge_idx < 0 or edge_idx >= num_edges
+    )
     for edge_idx in edge_indices:
         if 0 <= edge_idx < num_edges:
             counts[edge_idx] += 1
-    missing = [edge_idx for edge_idx, count in enumerate(counts.tolist()) if int(count) == 0]
-    duplicated = [edge_idx for edge_idx, count in enumerate(counts.tolist()) if int(count) > 1]
+    missing = [
+        edge_idx for edge_idx, count in enumerate(counts.tolist()) if int(count) == 0
+    ]
+    duplicated = [
+        edge_idx for edge_idx, count in enumerate(counts.tolist()) if int(count) > 1
+    ]
     if invalid or missing or duplicated:
         details: list[str] = []
         if invalid:
@@ -335,7 +263,7 @@ def _validate_group_payload_edge_cover(
         if duplicated:
             details.append(f"duplicated={duplicated}")
         raise ValueError(
-            "Raw feature-attention group payloads must cover every original edge exactly once; "
+            "Raw feature attention group payloads must cover every original edge exactly once, got "
             + ", ".join(details)
             + "."
         )
@@ -357,14 +285,14 @@ def _validate_group_position_mask(
     expected_mask = prompt_position_mask.to(dtype=torch.bool)
     if tuple(group_mask.shape) != tuple(expected_mask.shape):
         raise ValueError(
-            "Feature-attention payload group position_mask shape does not match "
-            f"the prompt-pool mask: group={tuple(group_mask.shape)} pool={tuple(expected_mask.shape)}."
+            "Feature attention payload group position_mask shape does not match "
+            f"the position mask of the prompt pool: group={tuple(group_mask.shape)} pool={tuple(expected_mask.shape)}."
         )
     _checked_host_scalar_condition(
         torch.eq(group_mask, expected_mask).all(),
         message=(
-            "Feature-attention payload group position_mask does not match "
-            "the prompt-pool mask."
+            "Feature attention payload group position_mask does not match "
+            "the position mask of the prompt pool."
         ),
         boundary="raw payload position-mask validation",
     )
@@ -384,10 +312,10 @@ def _validate_bounded_long_indices(
     upper_bound: int,
     boundary: str,
 ) -> None:
-    """Reject malformed indices through one safe host-scalar predicate."""
+    """Raise ValueError if any index lies outside ``[0, upper_bound)``."""
     if indices.dtype != torch.long or indices.ndim != 1:
         raise ValueError(
-            f"{boundary} indices must be one-dimensional torch.long tensors; "
+            f"{boundary} indices must be a one-dimensional torch.long tensor, "
             f"got shape={tuple(indices.shape)} dtype={indices.dtype}."
         )
     resolved_upper_bound = int(upper_bound)
@@ -400,17 +328,14 @@ def _validate_bounded_long_indices(
             indices >= 0,
             indices < resolved_upper_bound,
         ).all(),
-        message=(
-            f"indices must fall in [0, {resolved_upper_bound}) before indexed "
-            "device operations."
-        ),
+        message=f"indices must lie in [0, {resolved_upper_bound}).",
         boundary=boundary,
     )
 
 
 @dataclass(frozen=True)
 class _ValidatedContextSelection:
-    """One bounds-checked flattened context selection."""
+    """Batch and position indices of selected contexts after a bounds check."""
 
     batch_indices: Tensor
     position_indices: Tensor
@@ -429,7 +354,7 @@ def _validated_context_selection(
     num_positions: int,
     boundary: str,
 ) -> _ValidatedContextSelection:
-    """Validate flattened context metadata before any indexed device kernel."""
+    """Split flat context indices into batch and position indices after a bounds check."""
     resolved_batch_size = int(batch_size)
     resolved_num_positions = int(num_positions)
     if resolved_batch_size < 0:
@@ -459,10 +384,10 @@ def _select_validated_state_axis(
     *,
     boundary: str,
 ) -> Tensor:
-    """Select a state axis only after exact dtype and bounds validation."""
+    """Select ``state_indices`` along dimension 1 after checking their dtype and bounds."""
     if values.ndim < 2:
         raise ValueError(
-            f"{boundary} values must expose a state axis at dimension 1; "
+            f"{boundary} values must have a state axis at dimension 1, "
             f"got shape={tuple(values.shape)}."
         )
     _validate_bounded_long_indices(
@@ -481,39 +406,29 @@ def _scatter_encoded_objects(
     dtype: torch.dtype,
     device: torch.device,
 ) -> Tensor:
-    """Assemble object-indexed feature pieces without severing gradients."""
+    """Copy encoded feature pieces into a zero tensor along ``object_dim`` and keep their gradients."""
     if not pieces:
         return torch.zeros(base_shape, dtype=dtype, device=device)
     values = [piece_values for _piece_indices, piece_values in pieces]
     target_device = values[0].device
     target_dtype = values[0].dtype
-    with profiled_stage(
-        "feature_attention scatter encoded objects",
-        *values[:3],
-        fields={
-            "base_shape": tuple(int(dim) for dim in base_shape),
-            "object_dim": int(object_dim),
-            "num_pieces": len(pieces),
-            "target_device": str(target_device),
-        },
-    ):
-        output = torch.zeros(base_shape, dtype=target_dtype, device=target_device)
-        for piece_indices, piece_values in pieces:
-            _validate_bounded_long_indices(
-                piece_indices,
-                upper_bound=int(base_shape[int(object_dim)]),
-                boundary="encoded feature object-index validation",
+    output = torch.zeros(base_shape, dtype=target_dtype, device=target_device)
+    for piece_indices, piece_values in pieces:
+        _validate_bounded_long_indices(
+            piece_indices,
+            upper_bound=int(base_shape[int(object_dim)]),
+            boundary="encoded feature object-index validation",
+        )
+        indices = piece_indices.to(device=target_device, dtype=torch.long)
+        piece_values = piece_values.to(device=target_device, dtype=target_dtype)
+        if int(piece_values.shape[int(object_dim)]) != int(indices.numel()):
+            raise ValueError(
+                "Encoded feature piece shape does not match its object indices: "
+                f"values={tuple(piece_values.shape)} indices={tuple(indices.shape)} "
+                f"object_dim={int(object_dim)}."
             )
-            indices = piece_indices.to(device=target_device, dtype=torch.long)
-            piece_values = piece_values.to(device=target_device, dtype=target_dtype)
-            if int(piece_values.shape[int(object_dim)]) != int(indices.numel()):
-                raise ValueError(
-                    "Encoded feature piece shape does not match its object indices: "
-                    f"values={tuple(piece_values.shape)} indices={tuple(indices.shape)} "
-                    f"object_dim={int(object_dim)}."
-                )
-            output.index_copy_(int(object_dim), indices, piece_values)
-        return output
+        output.index_copy_(int(object_dim), indices, piece_values)
+    return output
 
 
 def _dense_source_values(
@@ -522,9 +437,16 @@ def _dense_source_values(
     device: torch.device,
 ) -> tuple[Tensor, Tensor]:
     if payload_group.source_clean is None or payload_group.source_corrupt is None:
-        if payload_group.source_clean_token_ids is None or payload_group.source_corrupt_token_ids is None:
-            raise ValueError("Raw feature attention requires dense source tensors or token-position ids.")
-        source_dim = int(payload_group.source_vocab_size or 0) + int(payload_group.source_pos_size or 0)
+        if (
+            payload_group.source_clean_token_ids is None
+            or payload_group.source_corrupt_token_ids is None
+        ):
+            raise ValueError(
+                "Raw feature attention requires dense source tensors or source token ids."
+            )
+        source_dim = int(payload_group.source_vocab_size or 0) + int(
+            payload_group.source_pos_size or 0
+        )
         clean = build_token_position_source_coefficients(
             token_ids=payload_group.source_clean_token_ids,
             vocab_size=int(payload_group.source_vocab_size or 0),
@@ -586,8 +508,8 @@ def _dense_payload_bank(
         num_positions = int(payload_group.position_mask.shape[1])
         if int(bank.shape[0]) != batch_size:
             raise ValueError(
-                f"Feature-attention payload group {payload_group.group_index} {role} "
-                f"batch axis must match position_mask batch {batch_size}; got {tuple(bank.shape)}."
+                f"Feature attention payload group {payload_group.group_index} {role} "
+                f"must have batch size {batch_size}, got shape {tuple(bank.shape)}."
             )
         if int(bank.shape[1]) == num_positions:
             bank = bank.unsqueeze(1)
@@ -595,27 +517,29 @@ def _dense_payload_bank(
             bank = bank.unsqueeze(2)
         else:
             raise ValueError(
-                f"Feature-attention payload group {payload_group.group_index} {role} "
-                "rank-3 tensor must have shape [B, P, D] or single-position [B, states, D]; "
+                f"Feature attention payload group {payload_group.group_index} {role} "
+                "must have shape [B, P, D], or [B, states, D] when P is 1, "
                 f"got {tuple(bank.shape)} with position_mask shape {tuple(payload_group.position_mask.shape)}."
             )
     if bank.ndim != 4:
         raise ValueError(
-            f"Feature-attention payload group {payload_group.group_index} {role} "
+            f"Feature attention payload group {payload_group.group_index} {role} "
             f"must have shape [B, states, P, D], got {tuple(bank.shape)}."
         )
     expected_batch = int(payload_group.position_mask.shape[0])
     expected_positions = int(payload_group.position_mask.shape[1])
     if int(bank.shape[0]) != expected_batch or int(bank.shape[2]) != expected_positions:
         raise ValueError(
-            f"Feature-attention payload group {payload_group.group_index} {role} "
-            "must match the prompt-pool [B, P] axes; "
+            f"Feature attention payload group {payload_group.group_index} {role} "
+            "must match the [B, P] axes of position_mask, "
             f"got {tuple(bank.shape)} with position_mask shape {tuple(payload_group.position_mask.shape)}."
         )
     return bank
 
 
-def _dense_grad_values(payload_group: EdgeShapeGroupPayload, *, device: torch.device) -> Tensor:
+def _dense_grad_values(
+    payload_group: EdgeShapeGroupPayload, *, device: torch.device
+) -> Tensor:
     grad_bank = _dense_payload_bank(
         payload_group.dest_grad,
         payload_group=payload_group,
@@ -689,7 +613,7 @@ def _raw_operator_source_factors(
     edge_ids: tuple[int, ...],
 ) -> tuple[tuple[Tensor, ...], tuple[Tensor, ...]]:
     if not edge_ids:
-        raise ValueError("Raw operator transport requires at least one component edge.")
+        raise ValueError("Raw edge operators require at least one component edge.")
     write_factors: list[Tensor] = []
     read_factors: list[Tensor] = []
     for edge_idx in edge_ids:
@@ -701,64 +625,22 @@ def _raw_operator_source_factors(
         record = raw_graph.edge_records[edge_idx]
         if int(record.edge_idx) != int(edge_idx):
             raise ValueError(
-                "Raw operator ownership requires edge-record indices to match their "
-                f"graph positions, got record.edge_idx={record.edge_idx} at {edge_idx}."
+                "Raw graph edge records must be stored at the position of their "
+                f"edge_idx, got record.edge_idx={record.edge_idx} at {edge_idx}."
             )
         write_factors.append(record.write_matrix)
         read_factors.append(record.read_matrix)
     factors = (*write_factors, *read_factors)
     if any(factor.requires_grad for factor in factors):
         raise ValueError(
-            "Raw graph operator factors must be immutable non-parameter tensors."
+            "Raw graph write and read matrices must not require gradients."
         )
     source_devices = {factor.device for factor in factors}
     if len(source_devices) != 1:
         raise ValueError(
-            "One raw operator group must store every write/read factor on one device."
+            "All write and read matrices of one edge group must be on one device."
         )
     return tuple(write_factors), tuple(read_factors)
-
-
-def _operator_factor_profile_fields(
-    *,
-    edge_count: int,
-    source_device: torch.device,
-    source_dtypes: tuple[torch.dtype, ...],
-    target_device: torch.device,
-    target_dtype: torch.dtype,
-    source_bytes: int,
-    factor_bytes: int,
-    cache_hit: bool,
-) -> dict[str, object]:
-    return {
-        "edge_count": int(edge_count),
-        "source_device": str(source_device),
-        "source_dtypes": tuple(str(dtype) for dtype in source_dtypes),
-        "target_device": str(target_device),
-        "target_dtype": str(target_dtype),
-        "source_bytes": int(source_bytes),
-        "factor_bytes": int(factor_bytes),
-        "staged_bytes": 0 if cache_hit else int(factor_bytes),
-        "transfer_bytes": (
-            0
-            if cache_hit or source_device == target_device
-            else int(factor_bytes)
-        ),
-        "cache_hit": bool(cache_hit),
-    }
-
-
-def _operator_factor_profile_items(
-    *tensors: Tensor,
-    source_device: torch.device,
-    target_device: torch.device,
-) -> tuple[object, ...]:
-    """Expose both sides of operator staging to multi-device profiling."""
-    return (
-        *tensors,
-        torch.device(source_device),
-        torch.device(target_device),
-    )
 
 
 def _stage_raw_operator_factors(
@@ -770,7 +652,7 @@ def _stage_raw_operator_factors(
     cache_owner: RawPromptPool | None = None,
     ownership_signature: tuple[object, ...] | None = None,
 ) -> _RawOperatorFactorBatch:
-    """Stack and transfer one uncached immutable operator-factor batch."""
+    """Stack the write and read matrices of one edge group and move them to ``device``."""
     edge_ids = _cpu_long_values(
         payload_group.edge_indices,
         name="Grouped raw edge identifiers",
@@ -783,44 +665,24 @@ def _stage_raw_operator_factors(
         _tensor_storage_signature(factor) for factor in source_factors
     )
     target_device = torch.device(device)
-    target_element_size = int(torch.empty((), dtype=dtype).element_size())
-    source_bytes = sum(
-        int(factor.numel()) * int(factor.element_size())
-        for factor in source_factors
-    )
-    factor_elements = sum(int(factor.numel()) for factor in source_factors)
-    factor_bytes = factor_elements * target_element_size
-    fields = _operator_factor_profile_fields(
-        edge_count=len(edge_ids),
-        source_device=source_device,
-        source_dtypes=source_dtypes,
-        target_device=target_device,
-        target_dtype=dtype,
-        source_bytes=source_bytes,
-        factor_bytes=factor_bytes,
-        cache_hit=False,
-    )
-    with profiled_stage(
-        "feature_attention operator factor staging",
-        *_operator_factor_profile_items(
-            *source_factors,
-            source_device=source_device,
-            target_device=target_device,
-        ),
-        fields=fields,
-    ):
-        write = torch.stack(write_factors, dim=0).to(
+    write = (
+        torch.stack(write_factors, dim=0)
+        .to(
             device=target_device,
             dtype=dtype,
-        ).contiguous()
-        read = torch.stack(read_factors, dim=0).to(
+        )
+        .contiguous()
+    )
+    read = (
+        torch.stack(read_factors, dim=0)
+        .to(
             device=target_device,
             dtype=dtype,
-        ).contiguous()
+        )
+        .contiguous()
+    )
     return _RawOperatorFactorBatch(
-        cache_owner_ref=(
-            None if cache_owner is None else weakref_ref(cache_owner)
-        ),
+        cache_owner_ref=(None if cache_owner is None else weakref_ref(cache_owner)),
         raw_graph=raw_graph,
         group_index=int(payload_group.group_index),
         edge_ids=edge_ids,
@@ -831,43 +693,6 @@ def _stage_raw_operator_factors(
         write=write,
         read=read,
     )
-
-
-def _profile_cached_raw_operator_factors(
-    factors: _RawOperatorFactorBatch,
-) -> None:
-    source_bytes = sum(
-        int(raw_tensor.numel()) * int(raw_tensor.element_size())
-        for edge_idx in factors.edge_ids
-        for raw_tensor in (
-            factors.raw_graph.edge_records[edge_idx].write_matrix,
-            factors.raw_graph.edge_records[edge_idx].read_matrix,
-        )
-    )
-    factor_bytes = (
-        int(factors.write.numel()) * int(factors.write.element_size())
-        + int(factors.read.numel()) * int(factors.read.element_size())
-    )
-    with profiled_stage(
-        "feature_attention operator factor staging",
-        *_operator_factor_profile_items(
-            factors.write,
-            factors.read,
-            source_device=factors.source_device,
-            target_device=factors.write.device,
-        ),
-        fields=_operator_factor_profile_fields(
-            edge_count=len(factors.edge_ids),
-            source_device=factors.source_device,
-            source_dtypes=factors.source_dtypes,
-            target_device=factors.write.device,
-            target_dtype=factors.write.dtype,
-            source_bytes=source_bytes,
-            factor_bytes=factor_bytes,
-            cache_hit=True,
-        ),
-    ):
-        pass
 
 
 def _edge_operator_transports(
@@ -884,7 +709,9 @@ def _edge_operator_transports(
         payload_group.edge_indices,
         name="Grouped raw edge identifiers",
     )
-    common_dtype = torch.promote_types(torch.promote_types(clean.dtype, corrupt.dtype), grad.dtype)
+    common_dtype = torch.promote_types(
+        torch.promote_types(clean.dtype, corrupt.dtype), grad.dtype
+    )
     clean = clean.to(device=device, dtype=common_dtype)
     corrupt = corrupt.to(device=device, dtype=common_dtype)
     grad = grad.to(device=device, dtype=common_dtype)
@@ -913,99 +740,63 @@ def _edge_operator_transports(
         )
     if write.dtype != common_dtype or read.dtype != common_dtype:
         raise ValueError(
-            "Cached operator factors must use the promoted feature dtype, got "
+            "Cached operator factors must use the common feature dtype, got "
             f"write={write.dtype}, read={read.dtype}, features={common_dtype}."
         )
-    common_fields = {
-        "edge_count": len(edge_ids),
-        "source_dim": int(clean.shape[-1]),
-        "dest_dim": int(grad.shape[-1]),
-        "compute_device": str(device),
-        "payload_storage_device": str(payload_group.dest_grad.device),
-        "factor_device": str(write.device),
-        "factor_bytes": (
-            int(write.numel()) * int(write.element_size())
-            + int(read.numel()) * int(read.element_size())
-        ),
-    }
     batch_size, num_positions, num_edges = map(int, clean.shape[:3])
     context_count = batch_size * num_positions
-    with profiled_stage(
-        "feature_attention operator layout preparation",
-        clean,
-        corrupt,
-        grad,
-        write,
-        read,
-        device,
-        fields={
-            **common_fields,
-            "context_count": int(context_count),
-            "operation": "permute, reshape, contiguous input and transpose materialization",
-        },
-    ):
-        clean_edges = clean.permute(2, 0, 1, 3).reshape(
+    clean_edges = (
+        clean.permute(2, 0, 1, 3)
+        .reshape(
             num_edges,
             context_count,
             int(clean.shape[-1]),
-        ).contiguous()
-        corrupt_edges = corrupt.permute(2, 0, 1, 3).reshape(
+        )
+        .contiguous()
+    )
+    corrupt_edges = (
+        corrupt.permute(2, 0, 1, 3)
+        .reshape(
             num_edges,
             context_count,
             int(corrupt.shape[-1]),
-        ).contiguous()
-        grad_edges = grad.permute(2, 0, 1, 3).reshape(
+        )
+        .contiguous()
+    )
+    grad_edges = (
+        grad.permute(2, 0, 1, 3)
+        .reshape(
             num_edges,
             context_count,
             int(grad.shape[-1]),
-        ).contiguous()
-        write = write.contiguous()
-        read = read.contiguous()
-        read_t = read.transpose(1, 2).contiguous()
-        write_t = write.transpose(1, 2).contiguous()
-
-    with profiled_stage(
-        "feature_attention operator algebra",
-        clean_edges,
-        corrupt_edges,
-        grad_edges,
-        write,
-        read,
-        read_t,
-        write_t,
-        device,
-        fields={
-            **common_fields,
-            "context_count": int(context_count),
-            "operation": "batched matrix multiplication",
-        },
-    ):
-        clean_shared = torch.bmm(clean_edges, write)
-        corrupt_shared = torch.bmm(corrupt_edges, write)
-        w_clean_edges = torch.bmm(clean_shared, read)
-        w_corrupt_edges = torch.bmm(corrupt_shared, read)
-        grad_shared = torch.bmm(grad_edges, read_t)
-        wt_grad_edges = torch.bmm(grad_shared, write_t)
-
-    with profiled_stage(
-        "feature_attention operator output layout",
-        w_clean_edges,
-        w_corrupt_edges,
-        wt_grad_edges,
-        device,
-        fields={
-            **common_fields,
-            "context_count": int(context_count),
-            "operation": "reshape and permute graph-facing outputs",
-        },
-    ):
-        w_clean = w_clean_edges.reshape(num_edges, batch_size, num_positions, -1).permute(1, 2, 0, 3)
-        w_corrupt = w_corrupt_edges.reshape(num_edges, batch_size, num_positions, -1).permute(1, 2, 0, 3)
-        wt_grad = wt_grad_edges.reshape(num_edges, batch_size, num_positions, -1).permute(1, 2, 0, 3)
+        )
+        .contiguous()
+    )
+    write = write.contiguous()
+    read = read.contiguous()
+    read_t = read.transpose(1, 2).contiguous()
+    write_t = write.transpose(1, 2).contiguous()
+    clean_shared = torch.bmm(clean_edges, write)
+    corrupt_shared = torch.bmm(corrupt_edges, write)
+    w_clean_edges = torch.bmm(clean_shared, read)
+    w_corrupt_edges = torch.bmm(corrupt_shared, read)
+    grad_shared = torch.bmm(grad_edges, read_t)
+    wt_grad_edges = torch.bmm(grad_shared, write_t)
+    w_clean = w_clean_edges.reshape(num_edges, batch_size, num_positions, -1).permute(
+        1, 2, 0, 3
+    )
+    w_corrupt = w_corrupt_edges.reshape(
+        num_edges, batch_size, num_positions, -1
+    ).permute(1, 2, 0, 3)
+    wt_grad = wt_grad_edges.reshape(num_edges, batch_size, num_positions, -1).permute(
+        1, 2, 0, 3
+    )
     return w_clean, w_corrupt, wt_grad
 
 
-def _promoted_payload_dtype(group_payloads: Sequence[EdgeShapeGroupPayload]) -> torch.dtype:
+def _promoted_payload_dtype(
+    group_payloads: Sequence[EdgeShapeGroupPayload],
+) -> torch.dtype:
     dtype: torch.dtype | None = None
     for payload_group in group_payloads:
         for values in (
@@ -1018,7 +809,11 @@ def _promoted_payload_dtype(group_payloads: Sequence[EdgeShapeGroupPayload]) -> 
         ):
             if values is None or not values.is_floating_point():
                 continue
-            dtype = values.dtype if dtype is None else torch.promote_types(dtype, values.dtype)
+            dtype = (
+                values.dtype
+                if dtype is None
+                else torch.promote_types(dtype, values.dtype)
+            )
     return torch.float32 if dtype is None else dtype
 
 
@@ -1029,10 +824,10 @@ def _component_node_observations_match(
     reference: Tensor,
     position_mask: Tensor,
 ) -> Tensor:
-    """Return one device scalar for bounded synchronized validation."""
+    """Return a boolean scalar tensor that is True if ``values`` match ``reference`` at all valid positions."""
     if tuple(reference.shape) != tuple(values.shape):
         raise ValueError(
-            "Feature-attention component node observations disagree in shape "
+            "Feature attention component node observations disagree in shape "
             f"for {role_name}: {tuple(reference.shape)} != {tuple(values.shape)}."
         )
     valid_mask = position_mask.to(device=values.device, dtype=torch.bool)
@@ -1054,10 +849,10 @@ def _checked_host_scalar_condition(
     message: str,
     boundary: str,
 ) -> None:
-    """Fail closed after synchronously reading one boolean device scalar on the host."""
+    """Copy a boolean scalar tensor to the CPU and raise ValueError with ``message`` if it is False."""
     if condition.dtype != torch.bool or condition.ndim != 0:
         raise ValueError(
-            "Feature-attention validation conditions must be scalar boolean tensors; "
+            "Feature attention validation conditions must be scalar boolean tensors, "
             f"got shape={tuple(condition.shape)} dtype={condition.dtype} at {boundary}."
         )
     device = condition.device
@@ -1065,12 +860,12 @@ def _checked_host_scalar_condition(
         passed = bool(condition.detach().to(device="cpu").item())
     except RuntimeError as exc:
         raise ValueError(
-            "Feature-attention validation could not read its bounded host scalar at "
+            "Feature attention validation could not copy its result to the CPU at "
             f"{boundary} from {device}: {message}"
         ) from exc
     if not passed:
         raise ValueError(
-            f"Feature-attention validation failed at {boundary} on {device}: {message}"
+            f"Feature attention validation failed at {boundary} on {device}: {message}"
         )
 
 
@@ -1092,7 +887,7 @@ def _assert_component_node_observations_close(
         _checked_host_scalar_condition(
             matches,
             message=(
-                "Feature-attention component node observations disagree for "
+                "Feature attention component node observations disagree for "
                 f"repeated {role_name} coordinates."
             ),
             boundary="component-node duplicate-observation validation",
@@ -1111,7 +906,9 @@ def _assert_component_node_observations_close(
         role_detail = role_name
     else:
         if isinstance(node_indices, Tensor):
-            node_values = node_indices.detach().to(device="cpu", dtype=torch.long).tolist()
+            node_values = (
+                node_indices.detach().to(device="cpu", dtype=torch.long).tolist()
+            )
         else:
             node_values = [int(node_idx) for node_idx in node_indices]
         unique_nodes = sorted({int(node_idx) for node_idx in node_values})
@@ -1120,7 +917,7 @@ def _assert_component_node_observations_close(
         else:
             role_detail = f"nodes {unique_nodes} {role_name}"
     raise ValueError(
-        "Feature-attention component node observations disagree for "
+        "Feature attention component node observations disagree for "
         f"{role_detail} in valid support contexts "
         f"(max_abs_diff={max_abs_diff:.6g})."
     )
@@ -1136,25 +933,30 @@ def _align_context_features(
     feature_embedding_chunker: Callable[
         [Tensor, int, int, torch.dtype, torch.device],
         Tensor,
-    ] | None = None,
-    feature_embedding_requires_grad: bool = False,
+    ]
+    | None = None,
 ) -> Tensor:
     if features.ndim != 4:
         raise ValueError(
             f"{tag} expects feature values with shape [B, P, O, F], "
             f"got {tuple(features.shape)}."
         )
-    if position_mask.ndim != 2 or tuple(position_mask.shape) != tuple(features.shape[:2]):
+    if position_mask.ndim != 2 or tuple(position_mask.shape) != tuple(
+        features.shape[:2]
+    ):
         raise ValueError(
             f"{tag} position_mask must match the [B, P] prefix of features, "
             f"got mask {tuple(position_mask.shape)} for features {tuple(features.shape)}."
         )
     valid_context_mask = position_mask.to(device=features.device, dtype=torch.bool)
-    valid_context_indices = valid_context_mask.reshape(-1).nonzero(as_tuple=False).squeeze(-1)
-    valid_context_count = int(valid_context_indices.numel())
+    valid_context_indices = (
+        valid_context_mask.reshape(-1).nonzero(as_tuple=False).squeeze(-1)
+    )
     if int(valid_context_indices.numel()) > 0:
         object_count = int(features.shape[2])
-        max_batch_size = getattr(getattr(aligner, "config", None), "max_batch_size", None)
+        max_batch_size = getattr(
+            getattr(aligner, "config", None), "max_batch_size", None
+        )
         item_limit = (
             int(valid_context_indices.numel()) * max(1, object_count)
             if max_batch_size is None
@@ -1178,39 +980,16 @@ def _align_context_features(
                     message=f"{tag} received non-finite raw feature values.",
                     boundary=f"{tag} finite raw-feature validation",
                 )
-    observation_enabled = getattr(
-        aligner,
-        "eval_feature_attention_observation_enabled",
-        None,
-    )
-    aggregate_observation = (
-        bool(observation_enabled()) if callable(observation_enabled) else False
-    )
-    if not aggregate_observation:
-        profile_mark(
-            tag,
-            features,
-            position_mask,
-            context_count=valid_context_count,
-            object_count=int(features.shape[2]),
-            feature_count=int(features.shape[3]),
-            independent_item_count=valid_context_count * int(features.shape[2]),
-            context_axis_independent=True,
-            has_custom_feature_embeddings=(
-                feature_embeddings is not None or feature_embedding_chunker is not None
-            ),
-        )
     return aligner.align_context_feature_tensor(
         features,
         position_mask=position_mask,
         feature_embeddings=feature_embeddings,
         feature_embedding_chunker=feature_embedding_chunker,
-        feature_embedding_requires_grad=feature_embedding_requires_grad,
     )
 
 
 def _module_tensor_device(module: object, fallback: torch.device) -> torch.device:
-    """Use registered module state, or the trusted fallback for non-modules."""
+    """Return the module's tensor device, or the fallback when no tensor state exists."""
     fallback_device = torch.device(fallback)
     if not isinstance(module, nn.Module):
         return fallback_device
@@ -1237,13 +1016,15 @@ def _token_aware_object_chunk_limit(
     position_mask: Tensor,
 ) -> int:
     resolved_object_count = max(1, int(object_count))
-    # The static capacity is a conservative memory bound and avoids synchronizing
-    # a CUDA mask once for every node width and raw edge group.
+    # Counting every mask entry as a context gives an upper bound on memory and
+    # avoids reading a CUDA mask on the host for every node width and edge group.
     context_capacity = max(1, int(position_mask.numel()))
     item_plan = _resolve_1d_feature_attention_item_batch_plan(
         independent_item_count=context_capacity * resolved_object_count,
         feature_count=max(1, int(feature_count)),
-        max_batch_size=getattr(getattr(aligner, "config", None), "max_batch_size", None),
+        max_batch_size=getattr(
+            getattr(aligner, "config", None), "max_batch_size", None
+        ),
         num_heads=_aligner_num_heads(aligner),
         attention_score_element_budget=_aligner_attention_score_element_budget(aligner),
     )
@@ -1288,12 +1069,14 @@ def _contexts_per_feature_attention_chunk(
     *,
     num_contexts: int,
 ) -> int:
-    """Return the context cap after object chunks bound per-call item counts."""
+    """Return the largest number of contexts per TabPFN call for one workload."""
     resolved_contexts = max(1, int(num_contexts))
     plan = _resolve_1d_feature_attention_item_batch_plan(
         independent_item_count=resolved_contexts,
         feature_count=max(1, int(workload.feature_count)),
-        max_batch_size=getattr(getattr(workload.aligner, "config", None), "max_batch_size", None),
+        max_batch_size=getattr(
+            getattr(workload.aligner, "config", None), "max_batch_size", None
+        ),
         num_heads=_aligner_num_heads(workload.aligner),
         attention_score_element_budget=_aligner_attention_score_element_budget(
             workload.aligner
@@ -1302,20 +1085,12 @@ def _contexts_per_feature_attention_chunk(
     return max(1, min(resolved_contexts, int(plan.item_batch_limit)))
 
 
-def _graph_learner_must_preserve_full_context(graph_learner: nn.Module) -> bool:
-    """Return the public graph-learner context-preservation contract."""
-    must_preserve = getattr(graph_learner, "prompt_pool_must_preserve_full_context_batch", None)
-    if must_preserve is None:
-        return False
-    return bool(must_preserve())
-
-
 def _feature_attention_context_chunk_size(
     *,
     num_contexts: int,
     workloads: Sequence[_FeatureAttentionWorkload],
 ) -> int:
-    """Return the context cap implied by TabPFN independent-item limits."""
+    """Return the largest number of contexts per chunk that fits the TabPFN batch limits of every workload."""
     resolved_contexts = int(num_contexts)
     if resolved_contexts <= 0:
         return 1
@@ -1327,90 +1102,6 @@ def _feature_attention_context_chunk_size(
         )
         resolved_chunk_size = min(resolved_chunk_size, int(context_limit))
     return max(1, resolved_chunk_size)
-
-
-def _iter_feature_attention_runtime_context_chunk_sizes(
-    valid_contexts: int,
-    *,
-    stream_context_chunk_size: int,
-    feature_context_chunk_size: int,
-) -> tuple[int, ...]:
-    resolved_valid_contexts = int(valid_contexts)
-    if resolved_valid_contexts <= 0:
-        return (1,)
-    resolved_stream_chunk_size = max(
-        1,
-        min(resolved_valid_contexts, int(stream_context_chunk_size)),
-    )
-    resolved_feature_chunk_size = max(1, int(feature_context_chunk_size))
-    chunk_sizes: list[int] = []
-    for stream_start in range(0, resolved_valid_contexts, resolved_stream_chunk_size):
-        stream_stop = min(stream_start + resolved_stream_chunk_size, resolved_valid_contexts)
-        stream_contexts = int(stream_stop - stream_start)
-        for feature_start in range(0, stream_contexts, resolved_feature_chunk_size):
-            feature_stop = min(feature_start + resolved_feature_chunk_size, stream_contexts)
-            chunk_sizes.append(int(feature_stop - feature_start))
-    return tuple(chunk_sizes) or (1,)
-
-
-def _runtime_workload_object_chunk_count(
-    workload: _FeatureAttentionWorkload,
-    *,
-    context_count: int,
-) -> int:
-    return _token_aware_object_chunk_limit(
-        workload.aligner,
-        max(1, int(workload.object_count)),
-        feature_count=max(1, int(workload.feature_count)),
-        position_mask=torch.ones(
-            (max(1, int(context_count)), 1),
-            dtype=torch.bool,
-        ),
-    )
-
-
-def _feature_attention_workload_plan_fields(
-    workloads: Sequence[_FeatureAttentionWorkload],
-    *,
-    runtime_context_chunk_sizes: Sequence[int] | None = None,
-) -> dict[str, int]:
-    if not workloads:
-        return {
-            "feature_attention_workload_count": 0,
-            "feature_attention_max_object_count": 0,
-            "feature_attention_max_feature_axis_tokens": 0,
-            "feature_attention_min_attention_score_element_budget": 0,
-        }
-    if runtime_context_chunk_sizes is None:
-        max_object_count = max(
-            max(1, int(workload.object_count))
-            for workload in workloads
-        )
-    else:
-        resolved_context_chunk_sizes = tuple(
-            max(1, int(context_count))
-            for context_count in runtime_context_chunk_sizes
-        ) or (1,)
-        max_object_count = max(
-            _runtime_workload_object_chunk_count(
-                workload,
-                context_count=context_count,
-            )
-            for workload in workloads
-            for context_count in resolved_context_chunk_sizes
-        )
-    return {
-        "feature_attention_workload_count": len(workloads),
-        "feature_attention_max_object_count": max_object_count,
-        "feature_attention_max_feature_axis_tokens": max(
-            max(1, int(workload.feature_count)) + 1
-            for workload in workloads
-        ),
-        "feature_attention_min_attention_score_element_budget": min(
-            _aligner_attention_score_element_budget(workload.aligner)
-            for workload in workloads
-        ),
-    }
 
 
 def _payload_group_max_role_feature_count(
@@ -1435,8 +1126,12 @@ def _raw_payload_workloads(
     return [
         _FeatureAttentionWorkload(
             aligner=aligner,
-            object_count=_object_chunk_limit(aligner, int(payload_group.edge_indices.numel())),
-            feature_count=_payload_group_max_role_feature_count(raw_graph, payload_group),
+            object_count=_object_chunk_limit(
+                aligner, int(payload_group.edge_indices.numel())
+            ),
+            feature_count=_payload_group_max_role_feature_count(
+                raw_graph, payload_group
+            ),
         )
         for payload_group in group_payloads
         if int(payload_group.edge_indices.numel()) > 0
@@ -1479,7 +1174,9 @@ def _iter_edge_object_chunks(
     return tuple(chunks)
 
 
-def _tensor_has_state_axis(values: Tensor | None, payload_group: EdgeShapeGroupPayload) -> bool:
+def _tensor_has_state_axis(
+    values: Tensor | None, payload_group: EdgeShapeGroupPayload
+) -> bool:
     if values is None:
         return False
     if values.ndim == 4:
@@ -1534,7 +1231,9 @@ def _slice_payload_group_edges(
             sorted=True,
             return_inverse=True,
         )
-        remapped_source_indices = source_inverse.to(device=edge_source_state_indices.device)
+        remapped_source_indices = source_inverse.to(
+            device=edge_source_state_indices.device
+        )
         source_clean = _select_state_axis(payload_group.source_clean, source_unique)
         source_corrupt = _select_state_axis(payload_group.source_corrupt, source_unique)
         source_grad = _select_state_axis(payload_group.source_grad, source_unique)
@@ -1584,34 +1283,30 @@ def _select_context_tensor(
         return None
     if values.ndim not in {2, 3, 4}:
         raise ValueError(
-            "Feature-attention context slicing expects rank-2, rank-3, or rank-4 tensors, "
+            "Feature attention context selection expects a tensor with 2, 3, or 4 dimensions, "
             f"got {tuple(values.shape)}."
         )
     if int(values.shape[0]) != selection.batch_size:
         raise ValueError(
-            "Feature-attention context tensor batch dimension disagrees with its "
-            f"validated selection: {int(values.shape[0])} vs {selection.batch_size}."
+            f"Expected a context tensor with batch dimension {selection.batch_size}, "
+            f"got {int(values.shape[0])}."
         )
     if values.ndim == 4 and int(values.shape[2]) != selection.num_positions:
         raise ValueError(
-            "Feature-attention rank-4 context tensor position dimension "
-            "disagrees with its validated selection: "
-            f"{int(values.shape[2])} vs {selection.num_positions}."
+            "Expected a four-dimensional context tensor with position dimension "
+            f"{selection.num_positions}, got {int(values.shape[2])}."
         )
     if values.ndim == 3 and (
-        selection.num_positions > 1
-        and int(values.shape[1]) != selection.num_positions
+        selection.num_positions > 1 and int(values.shape[1]) != selection.num_positions
     ):
         raise ValueError(
-            "Feature-attention rank-3 context tensor position dimension "
-            "disagrees with its validated selection: "
-            f"{int(values.shape[1])} vs {selection.num_positions}."
+            "Expected a three-dimensional context tensor with position dimension "
+            f"{selection.num_positions}, got {int(values.shape[1])}."
         )
     if values.ndim == 2 and int(values.shape[1]) != selection.num_positions:
         raise ValueError(
-            "Feature-attention rank-2 context tensor position dimension "
-            "disagrees with its validated selection: "
-            f"{int(values.shape[1])} vs {selection.num_positions}."
+            "Expected a two-dimensional context tensor with position dimension "
+            f"{selection.num_positions}, got {int(values.shape[1])}."
         )
     batch_indices = selection.batch_indices.to(device=values.device)
     position_indices = selection.position_indices.to(device=values.device)
@@ -1623,7 +1318,7 @@ def _select_context_tensor(
         return values.index_select(0, batch_indices)
     if values.ndim == 2:
         return values[batch_indices, position_indices].unsqueeze(1)
-    raise AssertionError(f"Unhandled feature-attention context rank {values.ndim}.")
+    raise AssertionError(f"Unhandled context tensor with {values.ndim} dimensions.")
 
 
 def _select_token_position_context_coefficients(
@@ -1641,22 +1336,22 @@ def _select_token_position_context_coefficients(
     pos_basis_dim = int(pos_size)
     if token_vocab <= 0:
         raise ValueError(
-            "Token-position source coefficients require positive vocab_size, "
+            "Token and position coefficients require a positive vocab_size, "
             f"got {token_vocab}."
         )
     if pos_basis_dim < 0:
         raise ValueError(
-            "Token-position source coefficients require non-negative pos_size, "
+            "Token and position coefficients require a non-negative pos_size, "
             f"got {pos_basis_dim}."
         )
     if pos_basis_dim > 0 and selection.num_positions > pos_basis_dim:
         raise ValueError(
-            "Token-position source coefficients position metadata cannot represent all prompt positions exactly: "
-            f"num_positions={selection.num_positions} pos_size={pos_basis_dim}."
+            f"Expected at most pos_size={pos_basis_dim} positions, "
+            f"got num_positions={selection.num_positions}."
         )
     if token_ids.ndim != 2:
         raise ValueError(
-            "Token-position source coefficients require token_ids with shape [B, P], "
+            "Token and position coefficients require token_ids with shape [B, P], "
             f"got {tuple(token_ids.shape)}."
         )
     if (
@@ -1664,15 +1359,15 @@ def _select_token_position_context_coefficients(
         or int(token_ids.shape[1]) != selection.num_positions
     ):
         raise ValueError(
-            "Token-position source coefficients disagree with the validated "
-            "context-selection shape."
+            f"Expected token_ids of shape [{selection.batch_size}, {selection.num_positions}], "
+            f"got {tuple(token_ids.shape)}."
         )
     if token_ids.numel():
         min_token = int(token_ids.min().item())
         max_token = int(token_ids.max().item())
         if min_token < 0 or max_token >= token_vocab:
             raise ValueError(
-                "Token-position source coefficients token ids must fall in "
+                "Expected token ids in "
                 f"[0, {token_vocab}), got min={min_token} max={max_token}."
             )
     target_device = torch.device(device)
@@ -1709,13 +1404,15 @@ def _select_payload_group_contexts(
 ) -> EdgeShapeGroupPayload:
     resolved_num_positions = int(num_positions)
     if resolved_num_positions <= 0:
-        raise ValueError("Feature-attention context selection requires num_positions > 0.")
+        raise ValueError(
+            "Feature attention context selection requires num_positions > 0."
+        )
     if (
         payload_group.position_mask.ndim != 2
         or int(payload_group.position_mask.shape[1]) != resolved_num_positions
     ):
         raise ValueError(
-            "Feature-attention context selection requires a [B, P] position mask "
+            "Feature attention context selection requires a [B, P] position mask "
             "whose width equals num_positions."
         )
     selection = _validated_context_selection(
@@ -1729,13 +1426,17 @@ def _select_payload_group_contexts(
         selection,
     )
     if selected_dest_grad is None:
-        raise RuntimeError("EdgeShapeGroupPayload.dest_grad unexpectedly sliced to None.")
+        raise RuntimeError(
+            "EdgeShapeGroupPayload.dest_grad unexpectedly sliced to None."
+        )
     selected_position_mask = _select_context_tensor(
         payload_group.position_mask,
         selection,
     )
     if selected_position_mask is None:
-        raise RuntimeError("EdgeShapeGroupPayload.position_mask unexpectedly sliced to None.")
+        raise RuntimeError(
+            "EdgeShapeGroupPayload.position_mask unexpectedly sliced to None."
+        )
     selected_compute_device = (
         selected_dest_grad.device
         if compute_device is None
@@ -1807,41 +1508,16 @@ def _select_payload_group_contexts(
 
 
 class FeatureAttentionMixin:
-    """Raw circuit-token construction before official TabPFN feature attention."""
+    """Build feature role tensors from raw circuit features and encode them with TabPFN feature attention."""
 
     feature_creation: str
     aligner: TabPFNFeatureAligner
-
-    def configure_eval_feature_attention_observation(
-        self,
-        *,
-        enabled: bool,
-    ) -> None:
-        """Reset and optionally collect exact evaluation FeatureAttention work."""
-        self.aligner.configure_eval_feature_attention_observation(enabled=enabled)
-
-    def eval_feature_attention_observation(self) -> dict[str, int]:
-        """Return exact completed FeatureAttention chunk, item, and input-byte counts."""
-        return self.aligner.eval_feature_attention_observation()
-
-    def configure_eval_raw_operator_factor_cache(
-        self,
-        *,
-        enabled: bool,
-    ) -> None:
-        """Choose cached or no-retention operator factors during evaluation."""
-        if not isinstance(enabled, bool):
-            raise TypeError(
-                "Evaluation raw operator-factor cache control must be boolean."
-            )
-        self.clear_raw_operator_factor_cache()
-        setattr(self, "_cache_raw_operator_factors_in_eval", enabled)
 
     def clear_raw_operator_factor_cache(
         self,
         prompt_pool: RawPromptPool | None = None,
     ) -> None:
-        """Release all cached operator views, or only views owned by one pool."""
+        """Clear the cached write and read matrices, either all of them or only those of ``prompt_pool``."""
         cache = getattr(self, "_raw_operator_factor_cache", None)
         if cache is None:
             return
@@ -1865,14 +1541,14 @@ class FeatureAttentionMixin:
     ) -> tuple[tuple[object, ...], tuple[int, ...]]:
         if _raw_graph_from_prompt_pool(prompt_pool) is not raw_graph:
             raise ValueError(
-                "Raw operator cache ownership does not match the prompt pool's raw graph."
+                "Raw operator cache expects the raw graph of the prompt pool."
             )
         edge_ids = _cpu_long_values(
             payload_group.edge_indices,
             name="Grouped raw edge identifiers",
         )
         if not edge_ids:
-            raise ValueError("Raw operator transport requires at least one component edge.")
+            raise ValueError("Raw edge operators require at least one component edge.")
         payload_storage = int(payload_group.edge_indices.untyped_storage().data_ptr())
         ownership_matches: list[tuple[EdgeShapeGroupPayload, int, int]] = []
         for owner_group in prompt_pool.group_payloads or ():
@@ -1883,17 +1559,17 @@ class FeatureAttentionMixin:
                 continue
             owner_edge_ids = _cpu_long_values(
                 owner_group.edge_indices,
-                name="Prompt-pool raw edge identifiers",
+                name="Raw edge identifiers of the prompt pool",
             )
             ownership_matches.extend(
                 (owner_group, int(start), int(owner_storage))
-                for start in range(0, len(owner_edge_ids) - len(edge_ids) + 1)
-                if owner_edge_ids[start:start + len(edge_ids)] == edge_ids
+                for start in range(len(owner_edge_ids) - len(edge_ids) + 1)
+                if owner_edge_ids[start : start + len(edge_ids)] == edge_ids
             )
         if len(ownership_matches) != 1:
             raise ValueError(
-                "Raw operator cache payload metadata is not owned by the prompt-pool "
-                "group as one unambiguous contiguous edge slice."
+                "Raw operator cache expects the payload edges to be exactly one "
+                "contiguous slice of one edge group in the prompt pool."
             )
         owner_group, owner_start, owner_storage = ownership_matches[0]
         ownership_signature: tuple[object, ...] = (
@@ -1929,23 +1605,6 @@ class FeatureAttentionMixin:
             payload_group,
         )
         target_device = torch.device(device)
-        cache_in_eval = bool(
-            getattr(self, "_cache_raw_operator_factors_in_eval", True)
-        )
-        if (
-            isinstance(self, nn.Module)
-            and not self.training
-            and not cache_in_eval
-        ):
-            self.clear_raw_operator_factor_cache()
-            return _stage_raw_operator_factors(
-                raw_graph,
-                payload_group,
-                device=target_device,
-                dtype=dtype,
-                cache_owner=prompt_pool,
-                ownership_signature=ownership_signature,
-            )
         cache_key = (
             id(prompt_pool),
             int(payload_group.group_index),
@@ -1957,12 +1616,11 @@ class FeatureAttentionMixin:
         cache = getattr(self, "_raw_operator_factor_cache", None)
         if cache is None:
             cache = {}
-            setattr(self, "_raw_operator_factor_cache", cache)
+            self._raw_operator_factor_cache = cache
         dead_keys = [
             key
             for key, factors in cache.items()
-            if factors.cache_owner_ref is not None
-            and factors.cache_owner_ref() is None
+            if factors.cache_owner_ref is not None and factors.cache_owner_ref() is None
         ]
         for key in dead_keys:
             del cache[key]
@@ -1977,9 +1635,13 @@ class FeatureAttentionMixin:
                 cached.cache_owner_ref is None
                 or cached.cache_owner_ref() is not prompt_pool
             ):
-                raise RuntimeError("Raw operator cache owner identity collision.")
+                raise RuntimeError(
+                    "Raw operator cache entry belongs to a different prompt pool."
+                )
             if cached.raw_graph is not raw_graph:
-                raise RuntimeError("Raw operator cache graph identity collision.")
+                raise RuntimeError(
+                    "Raw operator cache entry belongs to a different raw graph."
+                )
             cache_is_current = (
                 cached.ownership_signature == ownership_signature
                 and cached.source_signature == source_signature
@@ -1989,7 +1651,6 @@ class FeatureAttentionMixin:
                 and cached.read.dtype == dtype
             )
             if cache_is_current:
-                _profile_cached_raw_operator_factors(cached)
                 return cached
             del cache[cache_key]
         factors = _stage_raw_operator_factors(
@@ -2082,28 +1743,11 @@ class FeatureAttentionMixin:
             )
         role_embeddings = getattr(self, "feature_role_embeddings", None)
         if role_embeddings is None:
-            raise RuntimeError("Feature attention classifiers must define feature_role_embeddings.")
-        with profiled_stage(
-            "feature_attention feature embedding chunker from ids",
-            coordinate_ids,
-            role_ids,
-            fields={
-                "object_count": int(coordinate_ids.shape[0])
-                if coordinate_ids.ndim >= 1
-                else 0,
-                "feature_count": int(coordinate_ids.shape[-1])
-                if coordinate_ids.ndim >= 1
-                else 0,
-                "output_dim": int(aligner.config.input_dim),
-                "embedding_kind": getattr(
-                    getattr(aligner, "model", None),
-                    "feature_positional_embedding",
-                    None,
-                ),
-            },
-        ):
-            coordinate_ids = coordinate_ids.detach().to(dtype=torch.long)
-            role_ids = role_ids.detach().to(dtype=torch.long)
+            raise RuntimeError(
+                "Feature attention classifiers must define feature_role_embeddings."
+            )
+        coordinate_ids = coordinate_ids.detach().to(dtype=torch.long)
+        role_ids = role_ids.detach().to(dtype=torch.long)
 
         def _chunker(
             object_indices: Tensor,
@@ -2146,10 +1790,16 @@ class FeatureAttentionMixin:
             raise ValueError("Feature attention requires at least one role to align.")
         slot_role_ids = tuple(int(role_id) for role_id in slot_role_ids)
         if not slot_role_ids:
-            raise ValueError("Feature attention requires at least one output role slot.")
-        slot_index_by_role = {role_id: slot_idx for slot_idx, role_id in enumerate(slot_role_ids)}
+            raise ValueError(
+                "Feature attention requires at least one output role slot."
+            )
+        slot_index_by_role = {
+            role_id: slot_idx for slot_idx, role_id in enumerate(slot_role_ids)
+        }
         if len(slot_index_by_role) != len(slot_role_ids):
-            raise ValueError(f"{tag} received duplicate output role slots {slot_role_ids}.")
+            raise ValueError(
+                f"{tag} received duplicate output role slots {slot_role_ids}."
+            )
         encoded_slots: Tensor | None = None
         encoded_prefix: tuple[int, ...] | None = None
         seen_role_ids: set[int] = set()
@@ -2164,7 +1814,9 @@ class FeatureAttentionMixin:
                 raise ValueError(f"{tag} received duplicate role id {role_id}.")
             seen_role_ids.add(role_id)
             values = role_spec.values
-            coordinate_ids = role_spec.coordinate_ids.to(device=values.device, dtype=torch.long)
+            coordinate_ids = role_spec.coordinate_ids.to(
+                device=values.device, dtype=torch.long
+            )
             if values.ndim != 4:
                 raise ValueError(
                     f"{tag} role {role_spec.name!r} expects values with shape [B, P, O, F], "
@@ -2192,9 +1844,6 @@ class FeatureAttentionMixin:
                 position_mask=position_mask,
                 tag=f"{tag} role={role_spec.name}",
                 feature_embedding_chunker=feature_embedding_chunker,
-                feature_embedding_requires_grad=bool(
-                    self.feature_role_embeddings.weight.requires_grad
-                ),
             )
             if encoded_prefix is None:
                 encoded_prefix = tuple(int(size) for size in encoded.shape[:-1])
@@ -2208,10 +1857,10 @@ class FeatureAttentionMixin:
                     f"{tag} role {role_spec.name!r} encoded prefix shape "
                     f"{tuple(encoded.shape[:-1])} does not match {encoded_prefix}."
                 )
-            if int(encoded.shape[-1]) != int(aligner.config.input_dim):
+            if int(encoded.shape[-1]) != int(aligner.config.output_dim):
                 raise ValueError(
                     f"{tag} role {role_spec.name!r} encoded width {int(encoded.shape[-1])} "
-                    f"does not match aligner width {int(aligner.config.input_dim)}."
+                    f"does not match aligner width {int(aligner.config.output_dim)}."
                 )
             assert encoded_slots is not None
             promoted_dtype = torch.promote_types(encoded_slots.dtype, encoded.dtype)
@@ -2219,24 +1868,7 @@ class FeatureAttentionMixin:
                 encoded_slots = encoded_slots.to(dtype=promoted_dtype)
             encoded_slots[..., slot_index_by_role[role_id], :] = encoded
         assert encoded_slots is not None
-        with profiled_stage(
-            "feature_attention role slots",
-            encoded_slots,
-            fields={
-                "tag": tag,
-                "role_count": len(role_specs),
-                "role_names": tuple(role_spec.name for role_spec in role_specs),
-                "slot_role_ids": slot_role_ids,
-                "slot_role_names": tuple(
-                    _FEATURE_ROLE_NAMES.get(role_id, str(role_id))
-                    for role_id in slot_role_ids
-                ),
-                "object_count": int(encoded_slots.shape[-3]),
-                "role_dim": int(encoded_slots.shape[-1]),
-                "output_dim": int(encoded_slots.shape[-2] * encoded_slots.shape[-1]),
-            },
-        ):
-            return encoded_slots.flatten(start_dim=-2)
+        return encoded_slots.flatten(start_dim=-2)
 
     def _edge_role_coordinate_ids(
         self,
@@ -2255,7 +1887,9 @@ class FeatureAttentionMixin:
             elif node_role == "destination":
                 node_idx = int(record.dst_idx)
             else:
-                raise ValueError(f"Unknown feature-attention edge node_role={node_role!r}.")
+                raise ValueError(
+                    f"Unknown feature attention edge node_role={node_role!r}."
+                )
             rows.append(
                 _coordinate_ids_for_node(
                     offsets,
@@ -2276,19 +1910,19 @@ class FeatureAttentionMixin:
     ) -> tuple[_FeatureRoleSpec, ...]:
         if values.ndim != 4:
             raise ValueError(
-                "Feature-attention component-node values must have shape [B, P, O, F], "
+                "Feature attention component node values must have shape [B, P, O, F], "
                 f"got {tuple(values.shape)}."
             )
         if int(values.shape[-1]) % 3 != 0:
             raise ValueError(
-                "Feature-attention component-node values must concatenate clean, corrupt, "
+                "Feature attention component node values must concatenate the clean, corrupted, "
                 f"and gradient roles, got width {int(values.shape[-1])}."
             )
         width = int(values.shape[-1]) // 3
         offsets, widths = _node_coordinate_offsets(raw_graph)
         node_index_values = _cpu_long_values(
             node_indices,
-            name="Component-node identifiers",
+            name="Component node identifiers",
         )
         coordinate_rows = [
             _coordinate_ids_for_node(
@@ -2302,7 +1936,7 @@ class FeatureAttentionMixin:
         coordinate_ids = torch.stack(coordinate_rows, dim=0)
         if int(coordinate_ids.shape[-1]) != width:
             raise ValueError(
-                "Feature-attention component-node coordinate width does not match "
+                "Feature attention component node coordinate width does not match "
                 f"value width {width}."
             )
         clean, corrupt, gradient = values.split(width, dim=-1)
@@ -2335,8 +1969,7 @@ class FeatureAttentionMixin:
         aligner: TabPFNFeatureAligner,
         position_mask: Tensor,
     ) -> Iterator[tuple[Tensor, Tensor]]:
-        # Grouped prompt payloads are host-resident streaming storage.
-        # The active aligner, rather than storage residency, owns execution.
+        # Keep stored features on the host and run selected chunks on the device of the aligner.
         target_device = _module_tensor_device(aligner, position_mask.device)
         target_dtype = _promoted_payload_dtype(group_payloads)
         batch_size, num_positions = map(int, position_mask.shape)
@@ -2348,7 +1981,7 @@ class FeatureAttentionMixin:
         ]
         if missing_width_nodes:
             raise ValueError(
-                "Feature-attention component nodes require a coordinate width "
+                "Feature attention component nodes require a coordinate width "
                 "for every original graph node. "
                 f"Missing widths for nodes {missing_width_nodes}."
             )
@@ -2387,16 +2020,13 @@ class FeatureAttentionMixin:
                 )
                 for role_name in ("clean", "corrupt", "gradient")
             }
-            # Membership is structural metadata, so keep it in Python rather than
-            # round-tripping device flags through the host on every observation.
+            # Track filled nodes in Python sets so that no device flag is read on
+            # the host for each observation.
             role_filled: dict[str, set[int]] = {
-                role_name: set()
-                for role_name in ("clean", "corrupt", "gradient")
+                role_name: set() for role_name in ("clean", "corrupt", "gradient")
             }
             pending_comparison_flags: list[Tensor] = []
-            pending_cpu_comparisons: list[
-                tuple[str, Tensor, Tensor, list[int]]
-            ] = []
+            pending_cpu_comparisons: list[tuple[str, Tensor, Tensor, list[int]]] = []
 
             def _accumulate_role_values(
                 *,
@@ -2408,12 +2038,12 @@ class FeatureAttentionMixin:
                     return
                 if values.ndim != 4:
                     raise ValueError(
-                        "Feature-attention component node observations must have "
+                        "Feature attention component node observations must have "
                         f"shape [B, P, O, D], got {tuple(values.shape)} for {role_name}."
                     )
                 if len(observed_nodes) != int(values.shape[2]):
                     raise ValueError(
-                        "Feature-attention component node observation count "
+                        "Feature attention component node observation count "
                         f"does not match node indices for {role_name}: "
                         f"{int(values.shape[2])} != {len(observed_nodes)}."
                     )
@@ -2436,14 +2066,13 @@ class FeatureAttentionMixin:
                 values = values.index_select(2, occurrence_tensor)
                 if int(values.shape[-1]) != int(width):
                     raise ValueError(
-                        "Feature-attention component node observation width "
-                        f"does not match raw graph node widths for {role_name}; "
+                        "Feature attention component node observation width "
+                        f"does not match raw graph node widths for {role_name}, "
                         f"width={int(values.shape[-1])}, nodes={selected_nodes}."
                     )
                 values = values.to(device=target_device, dtype=target_dtype)
                 local_indices_list = [
-                    local_by_node[int(node_idx)]
-                    for node_idx in selected_nodes
+                    local_by_node[int(node_idx)] for node_idx in selected_nodes
                 ]
                 first_position_by_local: dict[int, int] = {}
                 first_positions: list[int] = []
@@ -2454,7 +2083,9 @@ class FeatureAttentionMixin:
                 for occurrence_position, local_idx in enumerate(local_indices_list):
                     is_first = int(local_idx) not in first_position_by_local
                     if is_first:
-                        first_position_by_local[int(local_idx)] = int(occurrence_position)
+                        first_position_by_local[int(local_idx)] = int(
+                            occurrence_position
+                        )
                         first_positions.append(int(occurrence_position))
                         first_local_indices.append(int(local_idx))
                     if int(local_idx) in filled_before_call or not is_first:
@@ -2500,7 +2131,10 @@ class FeatureAttentionMixin:
                         device=values.device,
                     )
                     compare_local_tensor = torch.tensor(
-                        [local_indices_list[position] for position in compare_positions],
+                        [
+                            local_indices_list[position]
+                            for position in compare_positions
+                        ],
                         dtype=torch.long,
                         device=target_device,
                     )
@@ -2510,8 +2144,7 @@ class FeatureAttentionMixin:
                         compare_local_tensor,
                     )
                     compared_nodes = [
-                        selected_nodes[position]
-                        for position in compare_positions
+                        selected_nodes[position] for position in compare_positions
                     ]
                     comparison_flag = _component_node_observations_match(
                         role_name=role_name,
@@ -2529,7 +2162,9 @@ class FeatureAttentionMixin:
                 chunk_limit = _token_aware_object_chunk_limit(
                     aligner,
                     int(payload_group.edge_indices.numel()),
-                    feature_count=_payload_group_max_role_feature_count(raw_graph, payload_group),
+                    feature_count=_payload_group_max_role_feature_count(
+                        raw_graph, payload_group
+                    ),
                     position_mask=position_mask,
                 )
                 for payload_chunk in _iter_edge_object_chunks(
@@ -2537,9 +2172,13 @@ class FeatureAttentionMixin:
                     chunk_limit=chunk_limit,
                 ):
                     _validate_group_position_mask(position_mask, payload_chunk)
-                    clean, corrupt = _dense_source_values(payload_chunk, device=target_device)
+                    clean, corrupt = _dense_source_values(
+                        payload_chunk, device=target_device
+                    )
                     grad = _dense_grad_values(payload_chunk, device=target_device)
-                    source_grad = _dense_source_grad_values(payload_chunk, device=target_device)
+                    source_grad = _dense_source_grad_values(
+                        payload_chunk, device=target_device
+                    )
                     dest_clean = _dense_dest_values(
                         payload_chunk.dest_clean,
                         payload_chunk,
@@ -2599,7 +2238,7 @@ class FeatureAttentionMixin:
                     _checked_host_scalar_condition(
                         comparison_flags.all(),
                         message=(
-                            "Feature-attention component node observations disagree "
+                            "Feature attention component node observations disagree "
                             "for repeated component coordinates."
                         ),
                         boundary="component-node duplicate-observation validation",
@@ -2629,7 +2268,7 @@ class FeatureAttentionMixin:
                 ]
                 if missing_roles:
                     raise ValueError(
-                        "Feature-attention component nodes require clean, corrupt, "
+                        "Feature attention component nodes require clean, corrupted, "
                         "and gradient vectors for every original graph node. "
                         f"Node {node_idx} is missing {', '.join(missing_roles)}."
                     )
@@ -2650,27 +2289,14 @@ class FeatureAttentionMixin:
                 position_mask=position_mask,
             )
             for start in range(0, len(node_indices), chunk_limit):
-                chunk_node_indices = node_indices[start:start + chunk_limit]
-                with profiled_stage(
-                    "feature_attention collect component node chunk",
-                    position_mask,
-                    fields={
-                        "raw_nodes": int(raw_graph.num_nodes),
-                        "raw_edges": int(raw_graph.num_edges),
-                        "num_groups": len(group_payloads),
-                        "width": int(width),
-                        "chunk_start": int(start),
-                        "chunk_nodes": len(chunk_node_indices),
-                    },
-                ):
-                    width_values = _collect_node_chunk(
-                        width=width,
-                        node_indices=chunk_node_indices,
-                    )
+                chunk_node_indices = node_indices[start : start + chunk_limit]
+                width_values = _collect_node_chunk(
+                    width=width,
+                    node_indices=chunk_node_indices,
+                )
                 yield (
-                    # Node identifiers are immutable graph metadata. Keep them on
-                    # the host until the final scatter rather than reading them
-                    # back from CUDA while constructing coordinate identities.
+                    # Keep node indices on the CPU until the final scatter, so
+                    # that building coordinate ids does not read them from CUDA.
                     torch.as_tensor(chunk_node_indices, dtype=torch.long),
                     width_values,
                 )
@@ -2729,7 +2355,7 @@ class FeatureAttentionMixin:
                 batch_size,
                 num_positions,
                 raw_graph.num_nodes,
-                _role_slot_dim(int(aligner.config.input_dim), slot_role_ids),
+                _role_slot_dim(int(aligner.config.output_dim), slot_role_ids),
             ),
             object_dim=2,
             dtype=torch.float32,
@@ -2752,14 +2378,18 @@ class FeatureAttentionMixin:
         operator_cache_owner: RawPromptPool | None = None,
     ) -> Tensor:
         batch_size, num_positions = map(int, position_mask.shape)
-        fallback_device = position_mask.device if device is None else torch.device(device)
+        fallback_device = (
+            position_mask.device if device is None else torch.device(device)
+        )
         target_device = _module_tensor_device(aligner, fallback_device)
         edge_encoded_pieces: list[tuple[Tensor, Tensor]] = []
         for payload_group in group_payloads:
             chunk_limit = _token_aware_object_chunk_limit(
                 aligner,
                 int(payload_group.edge_indices.numel()),
-                feature_count=_payload_group_max_role_feature_count(raw_graph, payload_group),
+                feature_count=_payload_group_max_role_feature_count(
+                    raw_graph, payload_group
+                ),
                 position_mask=position_mask,
             )
             for payload_chunk in _iter_edge_object_chunks(
@@ -2780,7 +2410,9 @@ class FeatureAttentionMixin:
                     slot_role_ids=slot_role_ids,
                     tag=tag,
                 )
-                edge_indices = payload_chunk.edge_indices.to(device=encoded.device, dtype=torch.long)
+                edge_indices = payload_chunk.edge_indices.to(
+                    device=encoded.device, dtype=torch.long
+                )
                 edge_encoded_pieces.append((edge_indices, encoded))
         edge_encoded = _scatter_encoded_objects(
             pieces=edge_encoded_pieces,
@@ -2788,7 +2420,7 @@ class FeatureAttentionMixin:
                 batch_size,
                 num_positions,
                 raw_graph.num_edges,
-                _role_slot_dim(int(aligner.config.input_dim), slot_role_ids),
+                _role_slot_dim(int(aligner.config.output_dim), slot_role_ids),
             ),
             object_dim=2,
             dtype=dtype,
@@ -2796,6 +2428,45 @@ class FeatureAttentionMixin:
         )
         mask = position_mask.to(device=edge_encoded.device, dtype=edge_encoded.dtype)
         return edge_encoded * mask.unsqueeze(-1).unsqueeze(-1)
+
+    def _align_contexts(
+        self,
+        prompt_pool: RawPromptPool,
+        context_indices: Tensor,
+        *,
+        slot_role_ids: Sequence[int],
+        node_tag: str,
+        edge_tag: str,
+    ) -> _AlignedRawGraphFeatures:
+        raw_graph = _raw_graph_from_prompt_pool(prompt_pool)
+        group_payloads = prompt_pool.group_payloads or ()
+        if self.feature_creation != FEATURE_CREATION_RAW:
+            raise ValueError(f"Unsupported feature_creation {self.feature_creation!r}.")
+        if not group_payloads:
+            raise ValueError("Raw feature attention requires grouped edge payloads.")
+        _validate_group_position_masks(prompt_pool.position_mask, group_payloads)
+        compute_device = _module_tensor_device(
+            self.aligner, prompt_pool.position_mask.device
+        )
+        context_group_payloads = tuple(
+            _select_payload_group_contexts(
+                group,
+                context_indices,
+                num_positions=int(prompt_pool.position_mask.shape[1]),
+                compute_device=compute_device,
+            )
+            for group in group_payloads
+        )
+        return self._encode_aligned_raw_graph_features(
+            raw_graph,
+            context_group_payloads,
+            position_mask=context_group_payloads[0].position_mask,
+            aligner=self.aligner,
+            slot_role_ids=slot_role_ids,
+            node_tag=node_tag,
+            edge_tag=edge_tag,
+            operator_cache_owner=prompt_pool,
+        )
 
     def _encode_aligned_raw_graph_features(
         self,
@@ -2831,13 +2502,13 @@ class FeatureAttentionMixin:
         )
         if int(node_features.shape[-1]) != int(edge_features.shape[-1]):
             raise ValueError(
-                "Canonical raw feature alignment produced incompatible node and edge widths: "
+                "Raw feature alignment produced different node and edge widths: "
                 f"node={int(node_features.shape[-1])}, edge={int(edge_features.shape[-1])}."
             )
         if node_features.device != edge_features.device:
             raise RuntimeError(
-                "Canonical raw feature alignment must keep node and edge features on "
-                "one execution device, got "
+                "Raw feature alignment must return node and edge features on "
+                "one device, got "
                 f"nodes={node_features.device} edges={edge_features.device}."
             )
         return _AlignedRawGraphFeatures(
@@ -2856,18 +2527,18 @@ class FeatureAttentionMixin:
         edge_features = aligned.edge_features
         if node_features.ndim != 4 or edge_features.ndim != 4:
             raise ValueError(
-                "Line raw-feature packing expects node and edge features with shape "
+                "Line graph feature packing expects node and edge features with shape "
                 f"[B, P, O, D], got nodes={tuple(node_features.shape)} "
                 f"edges={tuple(edge_features.shape)}."
             )
         if tuple(node_features.shape[:2]) != tuple(edge_features.shape[:2]):
             raise ValueError(
-                "Line raw-feature packing requires matching context axes, got "
+                "Line graph feature packing requires matching context axes, got "
                 f"nodes={tuple(node_features.shape[:2])} edges={tuple(edge_features.shape[:2])}."
             )
         if int(node_features.shape[-1]) != int(edge_features.shape[-1]):
             raise ValueError(
-                "Line raw-feature packing requires matching graph-facing widths, got "
+                "Line graph feature packing requires matching feature widths, got "
                 f"nodes={int(node_features.shape[-1])} edges={int(edge_features.shape[-1])}."
             )
         role_dim = int(self.role_dim)
@@ -2917,7 +2588,7 @@ class FeatureAttentionMixin:
 
 
 class _FeatureAttentionModule(nn.Module, FeatureAttentionMixin):
-    """Module base that invalidates non-registered device caches on transforms."""
+    """Base module that clears the cached write and read matrices whenever ``_apply`` moves or casts it."""
 
     def _apply(
         self,
@@ -2929,7 +2600,7 @@ class _FeatureAttentionModule(nn.Module, FeatureAttentionMixin):
 
 
 class FeatureAttentionLineGraphClassifier(_FeatureAttentionModule):
-    """Line-graph classifier using official TabPFN feature attention."""
+    """Score circuit edges on the line graph with TabPFN feature attention and a graph learner."""
 
     def __init__(
         self,
@@ -2954,8 +2625,8 @@ class FeatureAttentionLineGraphClassifier(_FeatureAttentionModule):
         nn.init.normal_(self.feature_role_embeddings.weight, mean=0.0, std=0.02)
         if graph_learner is None:
             raise ValueError(
-                "FeatureAttentionLineGraphClassifier requires an explicit graph_learner. "
-                "Construct the DAGformer or DirGNN graph learner at the experiment boundary."
+                "FeatureAttentionLineGraphClassifier requires an explicit graph_learner, "
+                "such as a DAGformer or DirGNN classifier."
             )
         self.graph_learner = graph_learner
 
@@ -2972,8 +2643,13 @@ class FeatureAttentionLineGraphClassifier(_FeatureAttentionModule):
             and int(context_indices.numel()) > int(feature_context_chunk_size)
         ):
             encoded_chunks: list[Tensor] = []
-            for start in range(0, int(context_indices.numel()), int(feature_context_chunk_size)):
-                stop = min(start + int(feature_context_chunk_size), int(context_indices.numel()))
+            for start in range(
+                0, int(context_indices.numel()), int(feature_context_chunk_size)
+            ):
+                stop = min(
+                    start + int(feature_context_chunk_size),
+                    int(context_indices.numel()),
+                )
                 encoded_chunks.append(
                     self._encode_line_contexts(
                         prompt_pool,
@@ -2981,47 +2657,15 @@ class FeatureAttentionLineGraphClassifier(_FeatureAttentionModule):
                         feature_context_chunk_size=None,
                     )
                 )
-            with profiled_stage(
-                "feature_attention line concatenate inner context chunks",
-                fields={
-                    "num_contexts": int(context_indices.numel()),
-                    "feature_context_chunk_size": int(feature_context_chunk_size),
-                    "num_chunks": len(encoded_chunks),
-                },
-            ):
-                return torch.cat(encoded_chunks, dim=0)
-        raw_graph = _raw_graph_from_prompt_pool(prompt_pool)
-        group_payloads = prompt_pool.group_payloads or ()
+            return torch.cat(encoded_chunks, dim=0)
         context_count = int(context_indices.numel())
-        if self.feature_creation != FEATURE_CREATION_RAW:
-            raise ValueError(f"Unsupported feature_creation {self.feature_creation!r}.")
-        if not group_payloads:
-            raise ValueError("Raw feature attention requires grouped raw prompt payloads.")
-        _validate_group_position_masks(prompt_pool.position_mask, group_payloads)
-        num_positions = int(prompt_pool.position_mask.shape[1])
-        compute_device = _module_tensor_device(
-            self.aligner,
-            prompt_pool.position_mask.device,
-        )
-        context_group_payloads = tuple(
-            _select_payload_group_contexts(
-                payload_group,
-                context_indices,
-                num_positions=num_positions,
-                compute_device=compute_device,
-            )
-            for payload_group in group_payloads
-        )
-        context_position_mask = context_group_payloads[0].position_mask
-        aligned = self._encode_aligned_raw_graph_features(
-            raw_graph,
-            context_group_payloads,
-            position_mask=context_position_mask,
-            aligner=self.aligner,
+        raw_graph = _raw_graph_from_prompt_pool(prompt_pool)
+        aligned = self._align_contexts(
+            prompt_pool,
+            context_indices,
             slot_role_ids=self.graph_slot_role_ids,
-            node_tag="feature_attention tabpfn canonical raw nodes",
-            edge_tag="feature_attention tabpfn canonical raw edges",
-            operator_cache_owner=prompt_pool,
+            node_tag="feature_attention tabpfn raw nodes",
+            edge_tag="feature_attention tabpfn raw edges",
         )
         raw_encoded = self._pack_line_raw_edge_features(
             raw_graph,
@@ -3030,7 +2674,7 @@ class FeatureAttentionLineGraphClassifier(_FeatureAttentionModule):
         )[:, 0]
         if int(raw_encoded.shape[0]) != context_count:
             raise ValueError(
-                "Line raw-feature packing returned an unexpected context count, "
+                "Line graph feature packing returned an unexpected context count, "
                 f"got {int(raw_encoded.shape[0])} expected {context_count}."
             )
         return raw_encoded
@@ -3043,11 +2687,14 @@ class FeatureAttentionLineGraphClassifier(_FeatureAttentionModule):
     ) -> tuple[Tensor, list[Tensor]]:
         line_graph = _line_graph_from_prompt_pool(prompt_pool)
         raw_graph = _raw_graph_from_prompt_pool(prompt_pool)
-        valid_contexts = int(prompt_pool.position_mask.to(dtype=torch.bool).sum().item())
+        valid_contexts = int(
+            prompt_pool.position_mask.to(dtype=torch.bool).sum().item()
+        )
         graph_chunk_size = self.graph_learner.prompt_pool_context_chunk_size(
             num_contexts=valid_contexts,
             num_nodes=int(line_graph.num_nodes),
             edge_index=line_graph.edge_index,
+            graph_connectivity=line_graph.graph_connectivity,
         )
         group_payloads = prompt_pool.group_payloads or ()
         workloads = [
@@ -3057,9 +2704,6 @@ class FeatureAttentionLineGraphClassifier(_FeatureAttentionModule):
         feature_context_chunk_size = _feature_attention_context_chunk_size(
             num_contexts=valid_contexts,
             workloads=workloads,
-        )
-        preserve_full_graph_context = _graph_learner_must_preserve_full_context(
-            self.graph_learner
         )
         topology_kwargs_factory = getattr(
             self.graph_learner,
@@ -3072,25 +2716,10 @@ class FeatureAttentionLineGraphClassifier(_FeatureAttentionModule):
             else dict(topology_kwargs_factory(line_graph))
         )
         chunk_size = max(1, min(valid_contexts, int(graph_chunk_size)))
-        record_graph_batch = getattr(
-            self.graph_learner,
-            "record_evaluation_context_batch_execution",
-            None,
-        )
-        if record_graph_batch is not None:
-            record_graph_batch(contexts_per_batch=chunk_size)
-        graph_batch_diagnostics = getattr(
-            self.graph_learner,
-            "evaluation_context_batch_diagnostics",
-            lambda: {},
-        )()
-        runtime_context_chunk_sizes = _iter_feature_attention_runtime_context_chunk_sizes(
-            valid_contexts,
-            stream_context_chunk_size=chunk_size,
-            feature_context_chunk_size=feature_context_chunk_size,
-        )
 
-        def _encode_context_indices(context_indices: Tensor) -> tuple[Tensor, list[Tensor]]:
+        def _encode_context_indices(
+            context_indices: Tensor,
+        ) -> tuple[Tensor, list[Tensor]]:
             dense_contexts = self._encode_line_contexts(
                 prompt_pool,
                 context_indices,
@@ -3110,52 +2739,30 @@ class FeatureAttentionLineGraphClassifier(_FeatureAttentionModule):
                 target_device=self.graph_learner.prompt_pool_device(),
                 reduce=reduce,
                 num_nodes=int(line_graph.num_nodes),
-                stage_prefix="feature_attention line streamed",
-                plan_fields={
-                    "line_edges": int(line_graph.edge_index.shape[1]),
-                    "feature_creation": self.feature_creation,
-                    "end_to_end_feature_attention": True,
-                    "training": bool(self.training and torch.is_grad_enabled()),
-                    "graph_context_chunk_size": int(graph_chunk_size),
-                    "stream_context_chunk_size": int(chunk_size),
-                    "feature_attention_context_chunk_size": int(feature_context_chunk_size),
-                    "feature_attention_inner_context_chunk_size": int(feature_context_chunk_size),
-                    "preserve_full_graph_context": bool(preserve_full_graph_context),
-                    **graph_batch_diagnostics,
-                    **_feature_attention_workload_plan_fields(
-                        workloads,
-                        runtime_context_chunk_sizes=runtime_context_chunk_sizes,
-                    ),
-                },
             )
         )
-        with profiled_stage(
-            "feature_attention line streamed output head",
-            pooled_hidden,
-            fields={
-                "num_nodes": int(pooled_hidden.shape[0]),
-                "hidden_dim": int(pooled_hidden.shape[-1]),
-            },
-        ):
-            logits = self.graph_learner.score_prompt_pool_hidden(pooled_hidden)
+        logits = self.graph_learner.score_prompt_pool_hidden(pooled_hidden)
         return logits, aggregated_edge_losses
 
     def forward_prompt_pool(
         self,
-        prompt_pool: RawPromptPool | DensePromptPool,
+        prompt_pool: RawPromptPool,
         *,
         reduce: str = "mean",
     ) -> tuple[Tensor, list[Tensor]]:
-        if isinstance(prompt_pool, DensePromptPool):
+        if not isinstance(prompt_pool, RawPromptPool):
             raise TypeError(
-                "FeatureAttentionLineGraphClassifier requires raw grouped prompt support, "
-                "not pre-densified DensePromptPool features."
+                "FeatureAttentionLineGraphClassifier requires RawPromptPool support."
             )
         return self._forward_prompt_pool_streamed(prompt_pool, reduce=reduce)
 
 
 class FeatureAttentionComponentGraphClassifier(_FeatureAttentionModule):
-    """Original component-graph classifier using raw component-node features."""
+    """Score circuit edges on the component graph with TabPFN feature attention and a graph learner.
+
+    Node features use the clean, corrupted, and gradient feature roles.
+    An edge skip connection appends all six feature roles to each edge state.
+    """
 
     def __init__(
         self,
@@ -3167,16 +2774,19 @@ class FeatureAttentionComponentGraphClassifier(_FeatureAttentionModule):
     ) -> None:
         super().__init__()
         self.feature_creation = str(feature_creation)
-        self.graph_slot_role_ids = _component_graph_slot_role_ids(
-            self.feature_creation
-        )
-        config, graph_input_dim = _infer_role_slot_config(
+        self.graph_slot_role_ids = _component_graph_slot_role_ids(self.feature_creation)
+        self.edge_slot_role_ids = _line_graph_slot_role_ids(self.feature_creation)
+        config, edge_skip_dim = _infer_role_slot_config(
             input_dim=int(input_dim),
             aligner_config=aligner_config,
-            slot_role_ids=self.graph_slot_role_ids,
+            slot_role_ids=self.edge_slot_role_ids,
         )
         self.role_dim = int(config.output_dim)
-        self.graph_input_dim = int(graph_input_dim)
+        self.graph_input_dim = _role_slot_dim(
+            self.role_dim,
+            self.graph_slot_role_ids,
+        )
+        self.edge_skip_dim = int(edge_skip_dim)
         self.aligner = _make_aligner(config)
         self.feature_role_embeddings = nn.Embedding(
             _NUM_FEATURE_ROLES,
@@ -3190,25 +2800,32 @@ class FeatureAttentionComponentGraphClassifier(_FeatureAttentionModule):
             )
         self.graph_learner = graph_learner
 
-    def _encode_component_node_contexts(
+    def _encode_component_contexts(
         self,
         prompt_pool: RawPromptPool,
         context_indices: Tensor,
         *,
         feature_context_chunk_size: int | None = None,
-    ) -> Tensor:
+    ) -> tuple[Tensor, Tensor]:
+        """Return the component node features and the edge skip features.
+
+        Node features have three feature roles and edge skip features have six.
+        One alignment call computes the clean, corrupted, and gradient values for both.
+        """
         if (
             feature_context_chunk_size is not None
             and int(feature_context_chunk_size) > 0
             and int(context_indices.numel()) > int(feature_context_chunk_size)
         ):
             chunks = [
-                self._encode_component_node_contexts(
+                self._encode_component_contexts(
                     prompt_pool,
-                    context_indices[start : min(
-                        start + int(feature_context_chunk_size),
-                        int(context_indices.numel()),
-                    )],
+                    context_indices[
+                        start : min(
+                            start + int(feature_context_chunk_size),
+                            int(context_indices.numel()),
+                        )
+                    ],
                     feature_context_chunk_size=None,
                 )
                 for start in range(
@@ -3217,45 +2834,35 @@ class FeatureAttentionComponentGraphClassifier(_FeatureAttentionModule):
                     int(feature_context_chunk_size),
                 )
             ]
-            with profiled_stage(
-                "feature_attention component graph concatenate inner context chunks",
-                fields={
-                    "num_contexts": int(context_indices.numel()),
-                    "feature_context_chunk_size": int(feature_context_chunk_size),
-                    "num_chunks": len(chunks),
-                },
-            ):
-                return torch.cat(chunks, dim=0)
+            return (
+                torch.cat([chunk[0] for chunk in chunks], dim=0),
+                torch.cat([chunk[1] for chunk in chunks], dim=0),
+            )
         raw_graph = prompt_pool.raw_graph
-        group_payloads = prompt_pool.group_payloads
-        if not group_payloads:
-            raise ValueError(
-                "Original component-graph feature attention requires grouped raw "
-                "prompt payloads."
-            )
-        _validate_group_position_masks(prompt_pool.position_mask, group_payloads)
-        num_positions = int(prompt_pool.position_mask.shape[1])
-        compute_device = _module_tensor_device(
-            self.aligner,
-            prompt_pool.position_mask.device,
+        aligned = self._align_contexts(
+            prompt_pool,
+            context_indices,
+            slot_role_ids=self.edge_slot_role_ids,
+            node_tag="feature_attention tabpfn component endpoint roles",
+            edge_tag="feature_attention tabpfn component operator edge roles",
         )
-        context_group_payloads = tuple(
-            _select_payload_group_contexts(
-                payload_group,
-                context_indices,
-                num_positions=num_positions,
-                compute_device=compute_device,
-            )
-            for payload_group in group_payloads
-        )
-        return self._encode_raw_node_role_features(
+        aligned_nodes = aligned.node_features[:, 0]
+        node_contexts = aligned_nodes[..., : self.graph_input_dim]
+        edge_skip = self._pack_line_raw_edge_features(
             raw_graph,
-            context_group_payloads,
-            position_mask=context_group_payloads[0].position_mask,
-            aligner=self.aligner,
-            slot_role_ids=self.graph_slot_role_ids,
-            tag="feature_attention tabpfn original component nodes",
+            aligned,
+            slot_role_ids=self.edge_slot_role_ids,
         )[:, 0]
+        if int(node_contexts.shape[-1]) != self.graph_input_dim:
+            raise RuntimeError(
+                "Component node feature width does not match graph_input_dim."
+            )
+        if int(edge_skip.shape[-1]) != self.edge_skip_dim:
+            raise RuntimeError(
+                "Component edge skip width does not match edge_skip_dim."
+            )
+
+        return node_contexts, edge_skip
 
     def _forward_prompt_pool_streamed(
         self,
@@ -3265,7 +2872,7 @@ class FeatureAttentionComponentGraphClassifier(_FeatureAttentionModule):
     ) -> tuple[Tensor, list[Tensor]]:
         component_graph = build_component_graph(
             prompt_pool.raw_graph,
-            graph_connectivity=prompt_pool.line_graph.graph_connectivity,
+            graph_connectivity=prompt_pool.graph_connectivity,
         )
         raw_graph = component_graph.raw_graph
         message_edge_index = component_graph.message_edge_index
@@ -3277,45 +2884,44 @@ class FeatureAttentionComponentGraphClassifier(_FeatureAttentionModule):
             num_contexts=valid_contexts,
             num_nodes=int(raw_graph.num_nodes),
             edge_index=message_edge_index,
+            graph_connectivity=component_graph.graph_connectivity,
         )
-        workloads = _component_node_workloads(self.aligner, raw_graph)
+        workloads = [
+            *_component_node_workloads(self.aligner, raw_graph),
+            *_raw_payload_workloads(
+                self.aligner,
+                raw_graph,
+                prompt_pool.group_payloads,
+            ),
+        ]
         feature_context_chunk_size = _feature_attention_context_chunk_size(
             num_contexts=valid_contexts,
             workloads=workloads,
         )
         chunk_size = max(1, min(valid_contexts, int(graph_chunk_size)))
-        record_graph_batch = getattr(
-            self.graph_learner,
-            "record_evaluation_context_batch_execution",
-            None,
-        )
-        if record_graph_batch is not None:
-            record_graph_batch(contexts_per_batch=chunk_size)
-        graph_batch_diagnostics = getattr(
-            self.graph_learner,
-            "evaluation_context_batch_diagnostics",
-            lambda: {},
-        )()
-        runtime_context_chunk_sizes = (
-            _iter_feature_attention_runtime_context_chunk_sizes(
-                valid_contexts,
-                stream_context_chunk_size=chunk_size,
-                feature_context_chunk_size=feature_context_chunk_size,
-            )
-        )
 
         def _encode_context_indices(
             context_indices: Tensor,
         ) -> tuple[Tensor, list[Tensor]]:
-            node_contexts = self._encode_component_node_contexts(
+            node_contexts, edge_skip = self._encode_component_contexts(
                 prompt_pool,
                 context_indices,
                 feature_context_chunk_size=feature_context_chunk_size,
             )
-            return self.graph_learner.encode_component_prompt_pool_context_batch(
-                node_contexts,
-                message_edge_index=message_edge_index,
-                component_edge_index=component_edge_index,
+            learned_edge_states, auxiliary_outputs = (
+                self.graph_learner.encode_component_prompt_pool_context_batch(
+                    node_contexts,
+                    message_edge_index=message_edge_index,
+                    component_edge_index=component_edge_index,
+                    graph_connectivity=component_graph.graph_connectivity,
+                )
+            )
+            return (
+                self.graph_learner.component_edge_pipeline.combine_edge_skip(
+                    learned_edge_states,
+                    edge_skip,
+                ),
+                auxiliary_outputs,
             )
 
         pooled_hidden, auxiliary_outputs = (
@@ -3326,292 +2932,28 @@ class FeatureAttentionComponentGraphClassifier(_FeatureAttentionModule):
                 target_device=self.graph_learner.prompt_pool_device(),
                 reduce=reduce,
                 num_nodes=int(raw_graph.num_edges),
-                stage_prefix="feature_attention component graph streamed",
-                plan_fields={
-                    "component_nodes": int(raw_graph.num_nodes),
-                    "component_edges": int(raw_graph.num_edges),
-                    "message_edges": int(message_edge_index.shape[1]),
-                    "feature_creation": self.feature_creation,
-                    "end_to_end_feature_attention": True,
-                    "training": bool(self.training and torch.is_grad_enabled()),
-                    "graph_context_chunk_size": int(graph_chunk_size),
-                    "stream_context_chunk_size": int(chunk_size),
-                    "feature_attention_context_chunk_size": int(
-                        feature_context_chunk_size
-                    ),
-                    "feature_attention_inner_context_chunk_size": int(
-                        feature_context_chunk_size
-                    ),
-                    **graph_batch_diagnostics,
-                    **_feature_attention_workload_plan_fields(
-                        workloads,
-                        runtime_context_chunk_sizes=runtime_context_chunk_sizes,
-                    ),
-                },
             )
         )
-        with profiled_stage(
-            "feature_attention component graph streamed output head",
-            pooled_hidden,
-            fields={
-                "component_edges": int(pooled_hidden.shape[0]),
-                "hidden_dim": int(pooled_hidden.shape[-1]),
-            },
-        ):
-            logits = self.graph_learner.score_prompt_pool_hidden(pooled_hidden)
+        logits = self.graph_learner.score_prompt_pool_hidden(pooled_hidden)
         return logits, list(auxiliary_outputs)
 
     def forward_prompt_pool(
         self,
-        prompt_pool: RawPromptPool | DensePromptPool,
+        prompt_pool: RawPromptPool,
         *,
         reduce: str = "mean",
     ) -> tuple[Tensor, list[Tensor]]:
         if not isinstance(prompt_pool, RawPromptPool):
             raise TypeError(
-                "Original component-graph feature attention requires RawPromptPool "
+                "FeatureAttentionComponentGraphClassifier requires RawPromptPool "
                 "support."
             )
         if self.feature_creation != FEATURE_CREATION_RAW:
             raise ValueError(
-                "Original component-graph feature attention requires raw features."
+                "FeatureAttentionComponentGraphClassifier requires raw features."
             )
         _validate_group_payload_edge_cover(
             prompt_pool.raw_graph,
             prompt_pool.group_payloads,
         )
         return self._forward_prompt_pool_streamed(prompt_pool, reduce=reduce)
-
-
-class FeatureAttentionHeterographClassifier(_FeatureAttentionModule):
-    """Component-edge incidence classifier using official TabPFN feature attention."""
-
-    def __init__(
-        self,
-        *,
-        input_dim: int,
-        feature_creation: str,
-        graph_learner: nn.Module,
-        aligner_config: FeatureAttentionConfig | None = None,
-    ) -> None:
-        super().__init__()
-        self.feature_creation = str(feature_creation)
-        self.graph_slot_role_ids = _heterograph_slot_role_ids(self.feature_creation)
-        config, graph_input_dim = _infer_role_slot_config(
-            input_dim=int(input_dim),
-            aligner_config=aligner_config,
-            slot_role_ids=self.graph_slot_role_ids,
-        )
-        self.role_dim = int(config.output_dim)
-        self.graph_input_dim = int(graph_input_dim)
-        self.aligner = _make_aligner(config)
-        self.feature_role_embeddings = nn.Embedding(_NUM_FEATURE_ROLES, self.role_dim)
-        nn.init.normal_(self.feature_role_embeddings.weight, mean=0.0, std=0.02)
-        if graph_learner is None:
-            raise ValueError(
-                "FeatureAttentionHeterographClassifier requires an explicit graph_learner. "
-                "Construct the DAGformer or DirGNN graph learner at the experiment boundary."
-            )
-        self.graph_learner = graph_learner
-
-    def _encode_heterograph_context_features(
-        self,
-        prompt_pool: RawPromptPool,
-        context_indices: Tensor,
-        *,
-        feature_context_chunk_size: int | None = None,
-    ) -> tuple[Tensor, Tensor]:
-        if (
-            feature_context_chunk_size is not None
-            and int(feature_context_chunk_size) > 0
-            and int(context_indices.numel()) > int(feature_context_chunk_size)
-        ):
-            node_chunks: list[Tensor] = []
-            edge_chunks: list[Tensor] = []
-            for start in range(0, int(context_indices.numel()), int(feature_context_chunk_size)):
-                stop = min(start + int(feature_context_chunk_size), int(context_indices.numel()))
-                node_chunk, edge_chunk = self._encode_heterograph_context_features(
-                    prompt_pool,
-                    context_indices[start:stop],
-                    feature_context_chunk_size=None,
-                )
-                node_chunks.append(node_chunk)
-                edge_chunks.append(edge_chunk)
-            with profiled_stage(
-                "feature_attention component_edge_incidence concatenate inner context chunks",
-                fields={
-                    "num_contexts": int(context_indices.numel()),
-                    "feature_context_chunk_size": int(feature_context_chunk_size),
-                    "num_chunks": len(node_chunks),
-                },
-            ):
-                return torch.cat(node_chunks, dim=0), torch.cat(edge_chunks, dim=0)
-        raw_graph = _raw_graph_from_prompt_pool(prompt_pool)
-        group_payloads = prompt_pool.group_payloads or ()
-        if not group_payloads:
-            raise ValueError("Component-edge incidence feature attention requires grouped raw prompt payloads.")
-        _validate_group_position_masks(prompt_pool.position_mask, group_payloads)
-        num_positions = int(prompt_pool.position_mask.shape[1])
-        compute_device = _module_tensor_device(
-            self.aligner,
-            prompt_pool.position_mask.device,
-        )
-        context_group_payloads = tuple(
-            _select_payload_group_contexts(
-                payload_group,
-                context_indices,
-                num_positions=num_positions,
-                compute_device=compute_device,
-            )
-            for payload_group in group_payloads
-        )
-        context_position_mask = context_group_payloads[0].position_mask
-        aligned = self._encode_aligned_raw_graph_features(
-            raw_graph,
-            context_group_payloads,
-            position_mask=context_position_mask,
-            aligner=self.aligner,
-            slot_role_ids=self.graph_slot_role_ids,
-            node_tag="feature_attention tabpfn canonical raw nodes",
-            edge_tag="feature_attention tabpfn canonical raw edges",
-            operator_cache_owner=prompt_pool,
-        )
-        node_features = aligned.node_features[:, 0]
-        edge_encoded = aligned.edge_features[:, 0]
-        edge_features = edge_encoded
-        return node_features, edge_features
-
-    def _forward_prompt_pool_streamed(
-        self,
-        prompt_pool: RawPromptPool,
-        *,
-        reduce: str,
-    ) -> tuple[Tensor, list[Tensor]]:
-        raw_graph = _raw_graph_from_prompt_pool(prompt_pool)
-        line_graph = _line_graph_from_prompt_pool(prompt_pool)
-        structural_graph = build_structural_heterograph(
-            raw_graph,
-            line_graph=line_graph,
-            graph_connectivity=line_graph.graph_connectivity,
-            device=line_graph.edge_index.device,
-        )
-        valid_contexts = int(prompt_pool.position_mask.to(dtype=torch.bool).sum().item())
-        graph_chunk_size = self.graph_learner.prompt_pool_context_chunk_size(
-            num_contexts=valid_contexts,
-            structural_graph=structural_graph,
-        )
-        group_payloads = prompt_pool.group_payloads or ()
-        workloads = [
-            *_component_node_workloads(self.aligner, raw_graph),
-            *_raw_payload_workloads(self.aligner, raw_graph, group_payloads),
-        ]
-        feature_context_chunk_size = _feature_attention_context_chunk_size(
-            num_contexts=valid_contexts,
-            workloads=workloads,
-        )
-        preserve_full_graph_context = _graph_learner_must_preserve_full_context(
-            self.graph_learner
-        )
-        chunk_size = max(1, min(valid_contexts, int(graph_chunk_size)))
-        record_graph_batch = getattr(
-            self.graph_learner,
-            "record_evaluation_context_batch_execution",
-            None,
-        )
-        if record_graph_batch is not None:
-            record_graph_batch(contexts_per_batch=chunk_size)
-        graph_batch_diagnostics = getattr(
-            self.graph_learner,
-            "evaluation_context_batch_diagnostics",
-            lambda: {},
-        )()
-        runtime_context_chunk_sizes = _iter_feature_attention_runtime_context_chunk_sizes(
-            valid_contexts,
-            stream_context_chunk_size=chunk_size,
-            feature_context_chunk_size=feature_context_chunk_size,
-        )
-
-        def _encode_context_indices(context_indices: Tensor) -> tuple[Tensor, list[Tensor]]:
-            node_contexts, edge_contexts = self._encode_heterograph_context_features(
-                prompt_pool,
-                context_indices,
-                feature_context_chunk_size=feature_context_chunk_size,
-            )
-            return self.graph_learner.encode_structural_prompt_pool_context_batch(
-                structural_graph,
-                node_contexts,
-                edge_contexts,
-            )
-
-        pooled_hidden, aggregated_edge_losses = (
-            self.graph_learner.prompt_pool_reducer().stream_context_indices(
-                position_mask=prompt_pool.position_mask,
-                encode_context_indices=_encode_context_indices,
-                chunk_size=chunk_size,
-                target_device=self.graph_learner.prompt_pool_device(),
-                reduce=reduce,
-                num_nodes=int(structural_graph.num_edge_nodes),
-                stage_prefix="feature_attention component_edge_incidence streamed",
-                plan_fields={
-                    "raw_nodes": int(raw_graph.num_nodes),
-                    "raw_edges": int(raw_graph.num_edges),
-                    "structural_edges": int(structural_graph.edge_index.shape[1]),
-                    "message_edges": int(
-                        getattr(
-                            structural_graph,
-                            "message_passing_edge_index",
-                            structural_graph.edge_index,
-                        ).shape[1]
-                    ),
-                    "feature_creation": self.feature_creation,
-                    "end_to_end_feature_attention": True,
-                    "training": bool(self.training and torch.is_grad_enabled()),
-                    "graph_context_chunk_size": int(graph_chunk_size),
-                    "stream_context_chunk_size": int(chunk_size),
-                    "feature_attention_context_chunk_size": int(feature_context_chunk_size),
-                    "feature_attention_inner_context_chunk_size": int(feature_context_chunk_size),
-                    "preserve_full_graph_context": bool(preserve_full_graph_context),
-                    **graph_batch_diagnostics,
-                    **_feature_attention_workload_plan_fields(
-                        workloads,
-                        runtime_context_chunk_sizes=runtime_context_chunk_sizes,
-                    ),
-                },
-            )
-        )
-        with profiled_stage(
-            "feature_attention component_edge_incidence streamed output head",
-            pooled_hidden,
-            fields={
-                "num_edge_nodes": int(pooled_hidden.shape[0]),
-                "hidden_dim": int(pooled_hidden.shape[-1]),
-            },
-        ):
-            edge_logits = self.graph_learner.score_prompt_pool_hidden(pooled_hidden)
-        return edge_logits, aggregated_edge_losses
-
-    def forward_prompt_pool(
-        self,
-        prompt_pool: RawPromptPool | DensePromptPool,
-        *,
-        reduce: str = "mean",
-    ) -> tuple[Tensor, list[Tensor]]:
-        if isinstance(prompt_pool, DensePromptPool):
-            raise TypeError("Component-edge incidence feature attention requires raw grouped prompt support.")
-        raw_graph = _raw_graph_from_prompt_pool(prompt_pool)
-        group_payloads = prompt_pool.group_payloads or ()
-        if not group_payloads:
-            raise ValueError("Component-edge incidence feature attention requires grouped raw prompt payloads.")
-        _validate_group_position_masks(prompt_pool.position_mask, group_payloads)
-        if self.feature_creation != FEATURE_CREATION_RAW:
-            raise ValueError("Component-edge incidence feature attention requires raw features.")
-        _validate_group_payload_edge_cover(raw_graph, group_payloads)
-        return self._forward_prompt_pool_streamed(prompt_pool, reduce=reduce)
-
-
-__all__ = [
-    "FeatureAttentionConfig",
-    "FeatureAttentionComponentGraphClassifier",
-    "FeatureAttentionHeterographClassifier",
-    "FeatureAttentionLineGraphClassifier",
-]

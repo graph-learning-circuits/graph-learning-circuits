@@ -1,12 +1,12 @@
-"""Source-backed configuration and grid construction for PGExplainer."""
+"""Training settings and hyperparameter grid for PGExplainer."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass
 from statistics import median
-from typing import Final, Iterable
-
+from typing import Final
 
 PG_SOURCE_SIZE_COEFFICIENTS: Final[tuple[float, ...]] = (
     0.01,
@@ -25,7 +25,7 @@ PG_DEFAULT_SAMPLING_BIAS: Final = 0.01
 
 @dataclass(frozen=True)
 class PGExplainerConfig:
-    """One target-local PGExplainer configuration."""
+    """Training settings for PGExplainer."""
 
     density_coefficient: float
     entropy_coefficient: float
@@ -48,7 +48,11 @@ class PGExplainerConfig:
             raise ValueError("density_coefficient must be finite and non-negative.")
         if not math.isfinite(self.entropy_coefficient) or self.entropy_coefficient < 0:
             raise ValueError("entropy_coefficient must be finite and non-negative.")
-        if isinstance(self.epochs, bool) or not isinstance(self.epochs, int) or self.epochs <= 0:
+        if (
+            isinstance(self.epochs, bool)
+            or not isinstance(self.epochs, int)
+            or self.epochs <= 0
+        ):
             raise ValueError("epochs must be positive.")
         if not math.isfinite(self.learning_rate) or self.learning_rate <= 0:
             raise ValueError("learning_rate must be finite and positive.")
@@ -56,16 +60,17 @@ class PGExplainerConfig:
             not math.isfinite(value) or value <= 0 for value in self.temperature
         ):
             raise ValueError("temperature must contain two finite positive values.")
-        if (
-            not math.isfinite(self.sampling_bias)
-            or not 0 <= self.sampling_bias < 0.5
-        ):
+        if not math.isfinite(self.sampling_bias) or not 0 <= self.sampling_bias < 0.5:
             raise ValueError("sampling_bias must satisfy 0 <= bias < 0.5.")
 
 
 @dataclass(frozen=True)
 class PGExplainerGridPoint:
-    """Indexed grid point with both source and normalized size coefficients."""
+    """One hyperparameter setting of the PGExplainer grid.
+
+    ``source_size_coefficient`` applies to the sum of the edge mask, and
+    ``config.density_coefficient`` applies to its mean.
+    """
 
     config_index: int
     reference_edge_count: float
@@ -73,11 +78,26 @@ class PGExplainerGridPoint:
     config: PGExplainerConfig
 
 
-def compute_reference_edge_count(edge_counts: Iterable[int]) -> float:
-    """Return the median candidate-edge count over the inventory.
+def serialize_pgexplainer_grid_point(
+    point: PGExplainerGridPoint,
+) -> dict[str, object]:
+    """Return one hyperparameter setting as a JSON-serializable dictionary."""
+    return {
+        "config_index": int(point.config_index),
+        "reference_edge_count": float(point.reference_edge_count),
+        "source_size_coefficient": float(point.source_size_coefficient),
+        "config": {
+            **asdict(point.config),
+            "temperature": list(point.config.temperature),
+        },
+    }
 
-    An even inventory averages the two central counts, so the result need not
-    be an integer.
+
+def compute_reference_edge_count(edge_counts: Iterable[int]) -> float:
+    """Return the median number of edges over the cases.
+
+    For an even number of cases, the median is the mean of the two middle counts,
+    so it need not be an integer.
     """
     counts = tuple(edge_counts)
     if not counts:
@@ -93,14 +113,12 @@ def compute_reference_edge_count(edge_counts: Iterable[int]) -> float:
 def build_pgexplainer_grid(
     reference_edge_count: float,
 ) -> tuple[PGExplainerGridPoint, ...]:
-    """Build the six-by-three grid of size and entropy coefficients.
+    """Return the 18 hyperparameter settings from six size and three entropy coefficients.
 
-    The paper penalizes the summed mask, which scales with graph size; the
-    penalty here is on the mean.
-    Scaling each source coefficient by ``reference_edge_count`` makes the two
-    agree exactly at a graph of that size, so the paper's values remain
-    meaningful while a case twice as large is no longer penalized twice as
-    hard.
+    The size coefficients apply to the sum of the edge mask.
+    The function multiplies them by the reference edge count because the size penalty
+    of ``CircuitPGExplainer`` uses the mean of the edge mask.
+    Both penalties agree on a graph with the reference number of edges.
     """
     if not math.isfinite(reference_edge_count) or reference_edge_count <= 0:
         raise ValueError("reference_edge_count must be finite and positive.")

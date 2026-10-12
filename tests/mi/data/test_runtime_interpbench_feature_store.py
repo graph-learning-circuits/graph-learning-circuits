@@ -2,17 +2,15 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-import pytest
 import torch
 
 import mi.data.runtime_interpbench_feature_store as runtime_feature_store
 from mi.data.feature_bank import FeatureBankPool
+from mi.data.feature_bank_dataset import FeatureBankSplit, RawPromptPool
 from mi.data.runtime_interpbench_feature_store import (
     RuntimeInterpBenchCaseStore,
     select_runtime_interpbench_case_stores,
-    summarize_runtime_interpbench_materialization,
 )
-from mi.data.line_graph_feature_bank import LineGraphSplit, RawPromptPool
 from mi.importance.feature_alignment import FeatureAttentionAlignmentSpec
 from mi.importance.modular_pipeline import FEATURE_CREATION_RAW
 
@@ -43,43 +41,6 @@ def test_cuda_runtime_materialization_may_flush_cuda_allocator(monkeypatch) -> N
     runtime_feature_store._empty_cuda_cache_after_materialization("cuda:0")
 
     assert empty_cache_calls == [None]
-
-
-def test_runtime_materialization_synchronizes_device_boundaries(
-    monkeypatch,
-    tmp_path,
-) -> None:
-    synchronized_devices: list[str] = []
-    raw_graph = runtime_feature_store.coerce_raw_graph_artifact(_graph_payload())
-    monkeypatch.setattr(runtime_feature_store, "get_data_dir", lambda: tmp_path)
-    monkeypatch.setattr(
-        runtime_feature_store,
-        "synchronize_runtime_devices",
-        lambda device: synchronized_devices.append(str(device)),
-    )
-    monkeypatch.setattr(
-        runtime_feature_store,
-        "_empty_cuda_cache_after_materialization",
-        lambda _device: None,
-    )
-    monkeypatch.setattr(
-        RuntimeInterpBenchCaseStore,
-        "_load_patch_model_graph",
-        lambda _self, _details: (
-            object(),
-            object(),
-            object(),
-            raw_graph,
-        ),
-    )
-    store = RuntimeInterpBenchCaseStore(
-        "3",
-        batch_size=4,
-        materialize_device="cuda:0",
-    )
-
-    assert store.load_raw_graph() is raw_graph
-    assert synchronized_devices == ["cuda:0", "cuda:0"]
 
 
 def _graph_payload() -> dict[str, object]:
@@ -124,28 +85,39 @@ def _prompt_payload(batch_size: int) -> dict[str, torch.Tensor]:
         "source_grad_group_0": source_clean + 1.5,
         "dest_clean_group_0": source_clean + 2.5,
         "dest_corrupt_group_0": source_clean + 3.5,
-        "clean_inputs": torch.arange(batch_size * 3, dtype=torch.long).reshape(batch_size, 3),
-        "corrupt_inputs": torch.arange(batch_size * 3, dtype=torch.long).reshape(batch_size, 3) + 10,
+        "clean_inputs": torch.arange(batch_size * 3, dtype=torch.long).reshape(
+            batch_size, 3
+        ),
+        "corrupt_inputs": torch.arange(batch_size * 3, dtype=torch.long).reshape(
+            batch_size, 3
+        )
+        + 10,
     }
 
 
 def _behavior_payload(batch_size: int) -> dict[str, torch.Tensor]:
     return {
-        "clean_inputs": torch.arange(batch_size * 3, dtype=torch.long).reshape(batch_size, 3),
-        "corrupt_inputs": torch.arange(batch_size * 3, dtype=torch.long).reshape(batch_size, 3) + 10,
+        "clean_inputs": torch.arange(batch_size * 3, dtype=torch.long).reshape(
+            batch_size, 3
+        ),
+        "corrupt_inputs": torch.arange(batch_size * 3, dtype=torch.long).reshape(
+            batch_size, 3
+        )
+        + 10,
         "baseline_outputs": torch.zeros(batch_size, 3, 2),
     }
 
 
 def test_runtime_interpbench_store_materializes_in_memory(monkeypatch, tmp_path):
     calls: dict[str, int] = {"load_task": 0, "prompt": 0, "behavior": 0}
-    synchronized_devices: list[str] = []
 
     class FakeBuilder:
         def build(self, _patch_model, *, ground_truth_edges):
             return SimpleNamespace(
                 idx_to_edge={},
-                data=SimpleNamespace(edge_index=torch.tensor([[0], [1]], dtype=torch.long)),
+                data=SimpleNamespace(
+                    edge_index=torch.tensor([[0], [1]], dtype=torch.long)
+                ),
                 num_nodes=2,
                 num_edges=1,
                 node_names=["n0", "n1"],
@@ -185,7 +157,10 @@ def test_runtime_interpbench_store_materializes_in_memory(monkeypatch, tmp_path)
     )
     monkeypatch.setattr(
         "mi.data.runtime_interpbench_feature_store.build_interpbench_training_label_graph",
-        lambda task, *, device: (SimpleNamespace(zero_grad=lambda **_kwargs: None), {"edge"}),
+        lambda task, *, device: (
+            SimpleNamespace(zero_grad=lambda **_kwargs: None),
+            {"edge"},
+        ),
     )
     monkeypatch.setattr(
         "mi.data.runtime_interpbench_feature_store.CircuitGraphBuilder",
@@ -200,7 +175,10 @@ def test_runtime_interpbench_store_materializes_in_memory(monkeypatch, tmp_path)
         lambda *_args, pools, **_kwargs: SimpleNamespace(
             case_name="demo",
             benchmark_case=FakeBenchmarkCase(),
-            pools={FeatureBankPool(pool): fake_pool_objects[FeatureBankPool(pool)] for pool in pools},
+            pools={
+                FeatureBankPool(pool): fake_pool_objects[FeatureBankPool(pool)]
+                for pool in pools
+            },
         ),
     )
     monkeypatch.setattr(
@@ -219,11 +197,6 @@ def test_runtime_interpbench_store_materializes_in_memory(monkeypatch, tmp_path)
         "mi.data.runtime_interpbench_feature_store.get_data_dir",
         lambda: tmp_path,
     )
-    monkeypatch.setattr(
-        runtime_feature_store,
-        "synchronize_runtime_devices",
-        lambda device: synchronized_devices.append(str(device)),
-    )
 
     store = RuntimeInterpBenchCaseStore(
         "3",
@@ -234,7 +207,7 @@ def test_runtime_interpbench_store_materializes_in_memory(monkeypatch, tmp_path)
     payload = store.load_pool_payload(FeatureBankPool.TRAIN_SUPPORT)
     raw_graph = store.load_raw_graph()
     episode = store.load_support_episode(
-        LineGraphSplit.TRAIN,
+        FeatureBankSplit.TRAIN,
         alignment_spec=FeatureAttentionAlignmentSpec(
             input_dim=12,
             feature_creation=FEATURE_CREATION_RAW,
@@ -250,21 +223,11 @@ def test_runtime_interpbench_store_materializes_in_memory(monkeypatch, tmp_path)
     assert isinstance(episode.support, RawPromptPool)
     assert episode.support.num_examples == 1
     assert store.layout.root == tmp_path / "runtime_feature_store"
-    timing = store.runtime_materialization_timing()
-    assert timing["schema_version"] == 1
-    assert timing["metadata"]["materialization_count"] == 1
-    assert timing["metadata"]["cache_hit_count"] >= 2
-    summary = summarize_runtime_interpbench_materialization([store])
-    assert summary["total_s"] == timing["total_s"]
-    assert summary["metadata"]["case_count"] == 1
-    assert summary["metadata"]["materialized_case_count"] == 1
-    assert synchronized_devices == ["cpu", "cpu"]
 
     behavior = store.load_pool_payload(FeatureBankPool.TRAIN_BEHAVIOR)
 
     assert behavior["clean_inputs"].shape[0] == 1
     assert calls == {"load_task": 2, "prompt": 1, "behavior": 1}
-    assert synchronized_devices == ["cpu", "cpu", "cpu", "cpu"]
 
 
 def test_uncacheable_runtime_pool_payload_is_not_retained(monkeypatch, tmp_path):
@@ -279,7 +242,7 @@ def test_uncacheable_runtime_pool_payload_is_not_retained(monkeypatch, tmp_path)
     monkeypatch.setattr(
         RuntimeInterpBenchCaseStore,
         "_load_patch_model_graph",
-        lambda self, details: (
+        lambda self: (
             SimpleNamespace(case_id=self.manifest.case_id),
             SimpleNamespace(zero_grad=lambda **_kwargs: None),
             SimpleNamespace(),
@@ -342,9 +305,6 @@ def test_uncacheable_runtime_pool_payload_is_not_retained(monkeypatch, tmp_path)
 
     assert FeatureBankPool.TRAIN_SUPPORT in store._runtime_pool_payloads
     assert calls == {"prompt": 4}
-    timing = store.runtime_materialization_timing()
-    assert timing["metadata"]["materialization_count"] == 4
-    assert timing["metadata"]["cache_hit_count"] == 1
 
 
 def test_runtime_interpbench_load_raw_graph_does_not_build_fixed_prompt_pools(
@@ -358,7 +318,9 @@ def test_runtime_interpbench_load_raw_graph_does_not_build_fixed_prompt_pools(
             del ground_truth_edges
             return SimpleNamespace(
                 idx_to_edge={},
-                data=SimpleNamespace(edge_index=torch.tensor([[0], [1]], dtype=torch.long)),
+                data=SimpleNamespace(
+                    edge_index=torch.tensor([[0], [1]], dtype=torch.long)
+                ),
                 num_nodes=2,
                 num_edges=1,
                 node_names=["n0", "n1"],
@@ -379,7 +341,10 @@ def test_runtime_interpbench_load_raw_graph_does_not_build_fixed_prompt_pools(
     )
     monkeypatch.setattr(
         "mi.data.runtime_interpbench_feature_store.build_interpbench_training_label_graph",
-        lambda task, *, device: (SimpleNamespace(zero_grad=lambda **_kwargs: None), {"edge"}),
+        lambda task, *, device: (
+            SimpleNamespace(zero_grad=lambda **_kwargs: None),
+            {"edge"},
+        ),
     )
     monkeypatch.setattr(
         "mi.data.runtime_interpbench_feature_store.CircuitGraphBuilder",
@@ -410,7 +375,9 @@ def test_runtime_interpbench_load_raw_graph_does_not_build_fixed_prompt_pools(
     assert calls == {"load_task": 1, "prompt_pools": 0}
 
 
-def test_select_runtime_interpbench_case_stores_respects_support_sizes(tmp_path, monkeypatch):
+def test_select_runtime_interpbench_case_stores_respects_support_sizes(
+    tmp_path, monkeypatch
+):
     monkeypatch.setattr(
         "mi.data.runtime_interpbench_feature_store.get_data_dir",
         lambda: tmp_path,
@@ -431,22 +398,3 @@ def test_select_runtime_interpbench_case_stores_respects_support_sizes(tmp_path,
     assert store.manifest.metadata["val_query_size"] == 1
     assert store.manifest.shards[0].example_count == 4
     assert store.layout.root == tmp_path / "runtime_feature_store"
-
-
-def test_removed_full_support_episode_flag_fails_closed(tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        "mi.data.runtime_interpbench_feature_store.get_data_dir",
-        lambda: tmp_path,
-    )
-    store = RuntimeInterpBenchCaseStore(
-        "3",
-        batch_size=4,
-        materialize_device="cpu",
-    )
-
-    with pytest.raises(ValueError, match="full_support=True has been removed"):
-        store.load_support_episode(
-            LineGraphSplit.VAL,
-            full_support=True,
-            support_example_limit=1,
-        )

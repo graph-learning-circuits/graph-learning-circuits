@@ -1,12 +1,8 @@
-"""Directed message passing over PyG convolutions, with one shared root update.
+"""DirGNN graph learners built from PyG convolutions.
 
-Every arm wraps a ``DirGNNConv`` over a stock PyG convolution, which
-aggregates each node's in-neighbours and out-neighbours separately.
-The branches run with their own root and self-loop terms suppressed so that
-one root update applies per block rather than one per branch.
-
-The GCN arm needs its normalization replaced; see
-:func:`_one_way_degree_normalization`.
+Each ``DirGNNConv`` combines a convolution over incoming neighbors with a convolution over outgoing neighbors.
+The convolutions have no root weight and add no self loops.
+``DirGNNConv`` adds one root weight that both directions share.
 """
 
 from __future__ import annotations
@@ -14,7 +10,6 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from operator import index as _integer_index
 
 import torch
 import torch.nn.functional as F
@@ -23,22 +18,16 @@ from torch_geometric.nn import DirGNNConv, GATConv, GCNConv, GraphConv, SAGEConv
 from torch_geometric.nn.conv import MessagePassing
 from torch_geometric.utils import degree
 
-from mi.data.line_graph_feature_bank import DensePromptPool
-from mi.graphs.structural_heterograph import (
-    NUM_STRUCTURAL_HETEROGRAPH_NODE_TYPES,
-    StructuralHeterograph,
-)
+from mi.graphs.connectivity_controls import repeat_edge_index_for_disconnected_contexts
 from mi.importance.learned.component_edge_pipeline import (
     ComponentEdgePromptClassifier,
+    ComponentGraphEdgeReadout,
     IdentityComponentEdgeReadout,
-    IndexedComponentEdgeReadout,
     OrderedEndpointMLP,
+    _positive_integer,
 )
 from mi.importance.learned.prompt_pooling import DeepSetsPool, PromptPoolDeepSetsReducer
-from mi.utils.memory_profile import profile_mark, profiled_stage
 
-
-_DEFAULT_EVAL_CONTEXT_EDGES_PER_BATCH = 1_000_000
 DIRGNN_OPERATOR_ID = "pyg_dirgnn_graphconv"
 DIRGNN_GCN_OPERATOR_ID = "pyg_dirgnn_gcnconv"
 DIRGNN_SAGE_OPERATOR_ID = "pyg_dirgnn_sageconv"
@@ -60,7 +49,9 @@ DIRGNN_ROOT_BIAS = True
 DIRGNN_ROOT_POLICY = "one_shared_root"
 DIRGNN_RELATION_POLICY = "canonical_one_way_reverse_once_sum"
 DIRGNN_EDGE_WEIGHT_POLICY = "raw_signed_same_for_reverse"
-DIRGNN_GCN_NORMALIZATION = "source_outdegree_target_indegree_symmetric_per_directed_branch"
+DIRGNN_GCN_NORMALIZATION = (
+    "source_outdegree_target_indegree_symmetric_per_directed_branch"
+)
 DIRGNN_GCN_ADD_SELF_LOOPS = False
 DIRGNN_GCN_CACHED = False
 DIRGNN_GCN_IMPROVED = False
@@ -77,35 +68,22 @@ DIRGNN_GAT_EDGE_DIM = None
 DIRGNN_GAT_RESIDUAL = False
 DIRGNN_GAT_NEGATIVE_SLOPE = 0.2
 
-# Initialization of the SMPNN learnable residual scalars ``alpha1``/``alpha2``
-# (arXiv:2411.00835 Section 3.1). The paper uses 1e-6, which starts a very deep
-# stack near the identity. The stacks here are 2 to 6 layers over small circuit
-# graphs, where 1e-6 would leave message passing all but inactive for the whole
-# of a short training run, so this follows LayerScale's larger initialization.
+# SMPNN starts the residual scales at 1e-6.
+# The larger value keeps the message passing updates from vanishing in short training runs.
 DEFAULT_RESIDUAL_SCALE_INIT = 0.1
 
 
-def _coerce_positive_int(name: str, value: int) -> int:
-    if isinstance(value, bool):
-        raise TypeError(f"{name} must be an integer, not a boolean.")
-    try:
-        resolved = _integer_index(value)
-    except TypeError as exc:
-        raise TypeError(f"{name} must be an integer.") from exc
-    if resolved <= 0:
-        raise ValueError(f"{name} must be positive, got {resolved}.")
-    return resolved
-
-
 def normalize_dirgnn_convolution(value: object) -> str:
-    """Return a supported convolution name, rejecting anything but a plain string."""
+    """Return the lowercase convolution name, or raise if it is not supported."""
     if type(value) is not str:
-        raise TypeError("DirGNN convolution must be a literal string.")
+        raise TypeError(
+            f"DirGNN convolution must be a str, got {type(value).__name__}."
+        )
     resolved = value.strip().lower()
     if resolved not in DIRGNN_CONVOLUTION_CHOICES:
         raise ValueError(
-            f"Unsupported DirGNN convolution {value!r}; "
-            f"expected one of {list(DIRGNN_CONVOLUTION_CHOICES)}."
+            f"Unsupported DirGNN convolution {value!r}. "
+            f"Expected one of {list(DIRGNN_CONVOLUTION_CHOICES)}."
         )
     return resolved
 
@@ -128,54 +106,23 @@ def _context_chunk_size(
     return max(1, min(resolved_contexts, edge_budget // per_context_edges))
 
 
-def _repeat_edge_index_for_disconnected_contexts(
-    edge_index: Tensor,
-    *,
-    num_nodes_per_context: int,
-    num_contexts: int,
-    device: torch.device,
-) -> Tensor:
-    if edge_index.ndim != 2 or edge_index.shape[0] != 2:
-        raise ValueError(
-            "Expected edge_index with shape [2, E], "
-            f"got {tuple(edge_index.shape)}."
-        )
-    base_edges = int(edge_index.shape[1])
-    if base_edges == 0:
-        return torch.empty((2, 0), dtype=torch.long, device=device)
-    resolved_nodes = int(num_nodes_per_context)
-    if resolved_nodes <= 0:
-        raise ValueError("num_nodes_per_context must be positive when edges are present.")
-    resolved_contexts = int(num_contexts)
-    offsets = (
-        torch.arange(resolved_contexts, device=device, dtype=torch.long)
-        .repeat_interleave(base_edges)
-        .mul_(resolved_nodes)
-    )
-    repeated = edge_index.to(device=device, dtype=torch.long).repeat(1, resolved_contexts)
-    return repeated + offsets.unsqueeze(0)
-
-
 class _ComponentEvaluationContextEdgeBudget:
-    """Non-serialized evaluation batching control shared by component DirGNNs."""
+    """Optional limit on the edges per context batch during evaluation, which checkpoints do not store."""
 
     _evaluation_max_context_edges_per_batch: int | None
-    _last_evaluation_context_batch_diagnostics: dict[str, int] | None
 
     def _initialize_evaluation_context_edge_budget(self) -> None:
         self._evaluation_max_context_edges_per_batch = None
-        self._last_evaluation_context_batch_diagnostics = None
 
     def configure_evaluation_context_edge_budget(
         self,
         max_context_edges_per_batch: int,
     ) -> None:
-        """Set a positive runtime-only budget for eval-mode no-grad execution."""
-        self._evaluation_max_context_edges_per_batch = _coerce_positive_int(
+        """Set the maximum number of edges per context batch in evaluation mode without gradients."""
+        self._evaluation_max_context_edges_per_batch = _positive_integer(
             "evaluation max_context_edges_per_batch",
             max_context_edges_per_batch,
         )
-        self._last_evaluation_context_batch_diagnostics = None
 
     def _evaluation_context_edge_budget_is_active(self) -> bool:
         return (
@@ -190,72 +137,10 @@ class _ComponentEvaluationContextEdgeBudget:
             return int(self._evaluation_max_context_edges_per_batch)
         return int(self.config.max_context_edges_per_batch)
 
-    def _record_evaluation_context_batch_plan(
-        self,
-        *,
-        num_contexts: int,
-        budgeted_edges_per_context: int,
-        contexts_per_batch: int,
-    ) -> None:
-        if not self._evaluation_context_edge_budget_is_active():
-            self._last_evaluation_context_batch_diagnostics = None
-            return
-        assert self._evaluation_max_context_edges_per_batch is not None
-        resolved_contexts = max(0, int(num_contexts))
-        resolved_edges = max(0, int(budgeted_edges_per_context))
-        resolved_batch = max(1, min(max(resolved_contexts, 1), int(contexts_per_batch)))
-        self._last_evaluation_context_batch_diagnostics = {
-            "evaluation_max_context_edges_per_batch_requested": int(
-                self._evaluation_max_context_edges_per_batch
-            ),
-            "evaluation_max_context_edges_per_batch_effective": int(
-                self._evaluation_max_context_edges_per_batch
-            ),
-            "evaluation_context_count": resolved_contexts,
-            "evaluation_budgeted_edges_per_context": resolved_edges,
-            "evaluation_contexts_per_graph_batch": resolved_batch,
-            "evaluation_graph_batch_count": (
-                math.ceil(resolved_contexts / resolved_batch)
-                if resolved_contexts > 0
-                else 0
-            ),
-            "evaluation_budgeted_edges_per_full_graph_batch": (
-                resolved_edges * resolved_batch
-            ),
-        }
-
-    def record_evaluation_context_batch_execution(
-        self,
-        *,
-        contexts_per_batch: int,
-    ) -> None:
-        """Record the realized outer stream batch after all execution limits."""
-        diagnostics = self._last_evaluation_context_batch_diagnostics
-        if diagnostics is None or not self._evaluation_context_edge_budget_is_active():
-            return
-        resolved_contexts = int(diagnostics["evaluation_context_count"])
-        resolved_edges = int(diagnostics["evaluation_budgeted_edges_per_context"])
-        resolved_batch = max(1, min(max(resolved_contexts, 1), int(contexts_per_batch)))
-        diagnostics["evaluation_contexts_per_graph_batch"] = resolved_batch
-        diagnostics["evaluation_graph_batch_count"] = (
-            math.ceil(resolved_contexts / resolved_batch)
-            if resolved_contexts > 0
-            else 0
-        )
-        diagnostics["evaluation_budgeted_edges_per_full_graph_batch"] = (
-            resolved_edges * resolved_batch
-        )
-
-    def evaluation_context_batch_diagnostics(self) -> dict[str, int]:
-        """Return the latest active evaluation batching plan, if any."""
-        if self._last_evaluation_context_batch_diagnostics is None:
-            return {}
-        return dict(self._last_evaluation_context_batch_diagnostics)
-
 
 @dataclass(frozen=True)
 class DirGNNConfig:
-    """Hyperparameters for the shared directed component graph learner."""
+    """Settings for the DirGNN graph learner."""
 
     hidden_channels: int = 64
     out_channels: int = 1
@@ -269,17 +154,17 @@ class DirGNNConfig:
         object.__setattr__(
             self,
             "hidden_channels",
-            _coerce_positive_int("hidden_channels", self.hidden_channels),
+            _positive_integer("hidden_channels", self.hidden_channels),
         )
         object.__setattr__(
             self,
             "out_channels",
-            _coerce_positive_int("out_channels", self.out_channels),
+            _positive_integer("out_channels", self.out_channels),
         )
         object.__setattr__(
             self,
             "num_layers",
-            _coerce_positive_int("num_layers", self.num_layers),
+            _positive_integer("num_layers", self.num_layers),
         )
         if isinstance(self.max_context_edges_per_batch, bool):
             raise TypeError(
@@ -307,13 +192,10 @@ class DirGNNConfig:
 
 
 class _RootlessGraphConv(GraphConv):
-    """PyG ``GraphConv`` with its own root update suppressed.
+    """``GraphConv`` without its root weight.
 
-    The surrounding DirGNN operator applies one shared root update, so a second
-    one inside each branch would double-count.
-    ``GraphConv`` already skips its root update on a bipartite input whose
-    target-side features are ``None``, which is the form used here; neighbour
-    aggregation and projection stay upstream's.
+    Passing ``(x, None)`` as a bipartite input skips the root term.
+    The enclosing ``DirGNNConv`` adds one shared root weight.
     """
 
     def __init__(
@@ -335,7 +217,7 @@ class _RootlessGraphConv(GraphConv):
         self.lin_root = None
 
     def reset_parameters(self) -> None:
-        """Reset active neighbor parameters without recreating a root path."""
+        """Reset the neighbor weights without creating a root weight."""
         MessagePassing.reset_parameters(self)
         self.lin_rel.reset_parameters()
         root_linear = getattr(self, "lin_root", None)
@@ -351,8 +233,7 @@ class _RootlessGraphConv(GraphConv):
     ) -> Tensor:
         if x.ndim != 2:
             raise ValueError(
-                "DirGNN GraphConv expects x with shape [N, D], "
-                f"got {tuple(x.shape)}."
+                f"DirGNN GraphConv expects x with shape [N, D], got {tuple(x.shape)}."
             )
         if edge_index.ndim != 2 or int(edge_index.shape[0]) != 2:
             raise ValueError(
@@ -386,7 +267,7 @@ def _build_graphconv_dirgnn(
     *,
     root_weight: bool,
 ) -> DirGNNConv:
-    resolved_hidden_channels = _coerce_positive_int(
+    resolved_hidden_channels = _positive_integer(
         "hidden_channels",
         hidden_channels,
     )
@@ -410,29 +291,12 @@ def _one_way_degree_normalization(
     flow: str,
     edge_weight: Tensor | None,
 ) -> Tensor:
-    """Return per-edge GCN coefficients that survive a one-way relation.
+    """Return GCN edge coefficients ``1 / sqrt(deg_out(source) * deg_in(target))``.
 
-    PyG's ``gcn_norm`` reads both endpoint degrees from a single scatter over
-    the aggregation index.
-    That recovers the symmetric coefficient only on an undirected graph, where
-    a node's in-degree and out-degree agree.
-    The component-edge incidence relations run one way between disjoint node
-    sets: original nodes write to edge nodes, edge nodes read from original
-    nodes.
-    Every source node therefore has aggregation-side degree zero, PyG maps the
-    resulting infinity to zero, and every neighbour message comes out exactly
-    zero.
-
-    Taking each degree from the side it is used on -- the source's out-degree
-    and the target's in-degree over the same relation -- is well defined on
-    one-way and bipartite relations, and collapses to the standard coefficient
-    when the two degrees agree.
-
-    Degrees count incident edges rather than summing ``edge_weight``: a signed
-    weighted degree can be zero or negative, which has no real inverse square
-    root.
-    ``edge_weight`` multiplies the coefficient afterwards, so the return value
-    is a normalization only when no weights are supplied.
+    Degrees count edges and ignore edge weights.
+    If ``edge_weight`` is given, the coefficients are multiplied by it.
+    PyG's ``gcn_norm`` normalizes both endpoints by the weighted in-degree, so a source without incoming edges would send no messages.
+    For unit weights, the coefficients equal those of ``gcn_norm`` without self loops when each node's in-degree equals its out-degree.
     """
     if edge_index.ndim != 2 or int(edge_index.shape[0]) != 2:
         raise ValueError(
@@ -444,12 +308,11 @@ def _one_way_degree_normalization(
     elif flow == "target_to_source":
         source_index, target_index = edge_index[1], edge_index[0]
     else:
-        raise ValueError(f"Unsupported message-passing flow {flow!r}.")
+        raise ValueError(f"Unsupported message passing flow {flow!r}.")
     out_degree = degree(source_index, num_nodes=num_nodes, dtype=dtype)
     in_degree = degree(target_index, num_nodes=num_nodes, dtype=dtype)
-    # A node only indexes the factor for the side it appears on, so every entry
-    # read already has degree at least one. The clamp keeps the unread
-    # entries finite rather than changing any coefficient.
+    # Every entry that is read belongs to a node with degree at least one.
+    # The clamp only keeps the unread entries finite.
     out_inverse_sqrt = out_degree.clamp(min=1.0).pow(-0.5)
     in_inverse_sqrt = in_degree.clamp(min=1.0).pow(-0.5)
     normalization = out_inverse_sqrt[source_index] * in_inverse_sqrt[target_index]
@@ -459,11 +322,9 @@ def _one_way_degree_normalization(
 
 
 class _OneWayNormalizedGCNConv(GCNConv):
-    """PyG ``GCNConv`` with :func:`_one_way_degree_normalization` substituted in.
+    """``GCNConv`` with the normalization of ``_one_way_degree_normalization``.
 
-    The parent runs with ``normalize=False`` and receives the coefficient as an
-    edge weight, so the linear map, message construction, and aggregation stay
-    upstream's; only the coefficient changes.
+    The parent class runs with ``normalize=False`` and receives the coefficients as edge weights.
     """
 
     def __init__(
@@ -492,8 +353,7 @@ class _OneWayNormalizedGCNConv(GCNConv):
     ) -> Tensor:
         if x.ndim != 2:
             raise ValueError(
-                "DirGNN GCN expects x with shape [N, D], "
-                f"got {tuple(x.shape)}."
+                f"DirGNN GCN expects x with shape [N, D], got {tuple(x.shape)}."
             )
         normalization = _one_way_degree_normalization(
             edge_index,
@@ -514,8 +374,8 @@ def _build_gcn_dirgnn(
     *,
     root_weight: bool,
 ) -> DirGNNConv:
-    """Build directed PyG GCN branches with one external shared root."""
-    resolved_hidden_channels = _coerce_positive_int(
+    """Build a ``DirGNNConv`` around the GCN convolution."""
+    resolved_hidden_channels = _positive_integer(
         "hidden_channels",
         hidden_channels,
     )
@@ -535,8 +395,8 @@ def _build_sage_dirgnn(
     *,
     root_weight: bool,
 ) -> DirGNNConv:
-    """Build directed PyG GraphSAGE branches with one shared outer root."""
-    resolved_hidden_channels = _coerce_positive_int(
+    """Build a ``DirGNNConv`` around ``SAGEConv``."""
+    resolved_hidden_channels = _positive_integer(
         "hidden_channels",
         hidden_channels,
     )
@@ -556,7 +416,7 @@ def _build_sage_dirgnn(
 
 
 class _ConcatenatedGATDirGNNConv(DirGNNConv):
-    """DirGNN over official concatenated GAT heads with one full-width root."""
+    """``DirGNNConv`` around ``GATConv`` with concatenated heads and a root weight of full hidden width."""
 
     def __init__(
         self,
@@ -564,7 +424,7 @@ class _ConcatenatedGATDirGNNConv(DirGNNConv):
         *,
         root_weight: bool,
     ) -> None:
-        resolved_hidden_channels = _coerce_positive_int(
+        resolved_hidden_channels = _positive_integer(
             "hidden_channels",
             hidden_channels,
         )
@@ -607,7 +467,7 @@ def _build_gat_dirgnn(
     *,
     root_weight: bool,
 ) -> DirGNNConv:
-    """Build directed PyG GAT branches with fixed concatenated heads."""
+    """Build a ``DirGNNConv`` around ``GATConv`` with four concatenated heads."""
     return _ConcatenatedGATDirGNNConv(
         hidden_channels,
         root_weight=root_weight,
@@ -642,142 +502,13 @@ def _build_component_dirgnn(
     )
 
 
-class WeightedDirGNNConv(DirGNNConv):
-    """PyG ``DirGNNConv(GraphConv)`` extended only with scalar edge weights."""
-
-    def __init__(self, hidden_channels: int) -> None:
-        resolved_hidden_channels = _coerce_positive_int(
-            "hidden_channels",
-            hidden_channels,
-        )
-        super().__init__(
-            _RootlessGraphConv(
-                resolved_hidden_channels,
-                resolved_hidden_channels,
-                aggr=DIRGNN_AGGREGATION,
-                bias=DIRGNN_NEIGHBOR_BIAS,
-            ),
-            alpha=DIRGNN_DIRECTION_ALPHA,
-            root_weight=True,
-        )
-
-    def forward(
-        self,
-        x: Tensor,
-        edge_index: Tensor,
-        edge_weight: Tensor,
-    ) -> Tensor:
-        if edge_index.ndim != 2 or int(edge_index.shape[0]) != 2:
-            raise ValueError(
-                "Weighted DirGNN expects edge_index with shape [2, E], "
-                f"got {tuple(edge_index.shape)}."
-            )
-        if edge_weight.ndim != 1 or int(edge_weight.shape[0]) != int(
-            edge_index.shape[1]
-        ):
-            raise ValueError(
-                "Weighted DirGNN expects edge_weight with shape [E], "
-                f"got {tuple(edge_weight.shape)} for edge_index "
-                f"{tuple(edge_index.shape)}."
-            )
-        resolved_edge_index = edge_index.to(device=x.device, dtype=torch.long)
-        resolved_edge_weight = edge_weight.to(device=x.device, dtype=x.dtype)
-        incoming = self.conv_in(
-            x,
-            resolved_edge_index,
-            edge_weight=resolved_edge_weight,
-        )
-        outgoing = self.conv_out(
-            x,
-            resolved_edge_index.flip([0]),
-            edge_weight=resolved_edge_weight,
-        )
-        out = self.alpha * outgoing + (1.0 - self.alpha) * incoming
-        if self.root_weight:
-            out = out + self.lin(x)
-        return out
-
-
-class RelationAwareDirGNNConv(nn.Module):
-    """Sum relation-specific PyG DirGNN neighbors with one shared root."""
-
-    def __init__(
-        self,
-        hidden_channels: int,
-        *,
-        num_relations: int,
-        convolution: str = DIRGNN_CONVOLUTION_GRAPHCONV,
-    ) -> None:
-        super().__init__()
-        self.hidden_channels = _coerce_positive_int(
-            "hidden_channels",
-            hidden_channels,
-        )
-        self.num_relations = _coerce_positive_int("num_relations", num_relations)
-        self.convolution = normalize_dirgnn_convolution(convolution)
-        self.relation_convs = nn.ModuleList(
-            _build_component_dirgnn(
-                self.hidden_channels,
-                root_weight=False,
-                convolution=self.convolution,
-            )
-            for _ in range(self.num_relations)
-        )
-        self.root_linear = nn.Linear(
-            self.hidden_channels,
-            self.hidden_channels,
-            bias=DIRGNN_ROOT_BIAS,
-        )
-
-    def forward(
-        self,
-        hidden: Tensor,
-        relation_edge_indices: Sequence[Tensor],
-    ) -> Tensor:
-        if len(relation_edge_indices) != self.num_relations:
-            raise ValueError(
-                "Relation-aware DirGNN received the wrong relation count: "
-                f"expected {self.num_relations}, got {len(relation_edge_indices)}."
-            )
-        update = self.root_linear(hidden)
-        for relation_conv, edge_index in zip(
-            self.relation_convs,
-            relation_edge_indices,
-            strict=True,
-        ):
-            if edge_index.ndim != 2 or int(edge_index.shape[0]) != 2:
-                raise ValueError(
-                    "Relation-aware DirGNN expects each edge index to have shape "
-                    f"[2, E], got {tuple(edge_index.shape)}."
-                )
-            update = update + relation_conv(hidden, edge_index)
-        return update
-
-
 class DirectedGraphConvCore(nn.Module):
-    """Pre-LN dual-residual SMPNN block around an official DirGNN operator.
+    """Apply one block of message passing and a feed-forward layer.
 
-    The block scaffolding follows the Scalable Message Passing Neural Network
-    of arXiv:2411.00835 Section 3.1: two Pre-LayerNorm sublayers (message
-    passing then a square feed-forward), each with a SiLU activation, a
-    learnable per-sublayer residual scalar (``alpha1``/``alpha2``), and a
-    residual connection that carries the sublayer input un-normalized.
-
-    The message-passing sublayer is a PyG ``DirGNNConv`` over the convolution
-    ``DirGNNConfig`` selects: GraphConv aggregates additively, GCN symmetrically
-    normalizes, GraphSAGE averages, and GAT concatenates four fixed attention
-    heads.
-    Each neighbour branch suppresses its own root or self-loop contribution,
-    leaving the adapter's single shared root as the only one.
-    Each sublayer normalizes its input and leaves the residual path
-    un-normalized, so aggregation sees ``norm1(hidden)`` while the residual
-    carries ``hidden``.
-
-    Two details depart from the paper.
-    The residual scalars start at 0.1 rather than 1e-6, for the reason given at
-    ``DEFAULT_RESIDUAL_SCALE_INIT``.
-    Each sublayer also applies dropout after its SiLU, which the paper's block
-    has none of; it is kept as a hyperparameter search axis.
+    The block follows SMPNN (arXiv:2411.00835, Section 3.1).
+    Each sublayer applies layer normalization before its operation, and SiLU and dropout after it.
+    A learned scalar scales the sublayer output before the residual addition.
+    The scalars start at ``residual_scale_init``.
     """
 
     def __init__(
@@ -789,12 +520,10 @@ class DirectedGraphConvCore(nn.Module):
         residual_scale_init: float = DEFAULT_RESIDUAL_SCALE_INIT,
     ) -> None:
         super().__init__()
-        self.hidden_channels = _coerce_positive_int("hidden_channels", hidden_channels)
+        self.hidden_channels = _positive_integer("hidden_channels", hidden_channels)
         if not isinstance(message_passing, nn.Module):
             raise TypeError("message_passing must be a torch.nn.Module.")
         self.message_passing = message_passing
-        # SMPNN scaffolding: pre-norms, a single square feed-forward, and the
-        # learnable per-sublayer residual scalars.
         self.norm1 = nn.LayerNorm(self.hidden_channels)
         self.norm2 = nn.LayerNorm(self.hidden_channels)
         self.ffn = nn.Linear(self.hidden_channels, self.hidden_channels)
@@ -820,8 +549,6 @@ class DirectedGraphConvCore(nn.Module):
                 "DirectedGraphConvCore hidden width mismatch: "
                 f"expected {self.hidden_channels}, got {int(hidden.shape[-1])}."
             )
-        # Message-passing sublayer: apply the directed operator to pre-normalized
-        # features, then SiLU, residual scaling, and the residual connection.
         normalized = self.norm1(hidden)
         update = self.message_passing(normalized, *message_args)
         if tuple(update.shape) != tuple(hidden.shape):
@@ -830,7 +557,6 @@ class DirectedGraphConvCore(nn.Module):
                 f"expected {tuple(hidden.shape)}, got {tuple(update.shape)}."
             )
         message_passing = hidden + self.alpha1 * self.dropout(F.silu(update))
-        # Feed-forward sublayer: pre-norm, square feed-forward, SiLU, residual.
         feed_forward_input = self.norm2(message_passing)
         return message_passing + self.alpha2 * self.dropout(
             F.silu(self.ffn(feed_forward_input))
@@ -838,7 +564,7 @@ class DirectedGraphConvCore(nn.Module):
 
 
 class DirGNNLineGraphClassifier(_ComponentEvaluationContextEdgeBudget, nn.Module):
-    """Directed component graph learner for directed line-digraph nodes."""
+    """Score circuit edges with DirGNN on the line graph."""
 
     def __init__(
         self,
@@ -847,7 +573,7 @@ class DirGNNLineGraphClassifier(_ComponentEvaluationContextEdgeBudget, nn.Module
     ) -> None:
         super().__init__()
         self._initialize_evaluation_context_edge_budget()
-        self.input_dim = _coerce_positive_int("input_dim", input_dim)
+        self.input_dim = _positive_integer("input_dim", input_dim)
         self.config = config or DirGNNConfig()
         self.input_projection = nn.Linear(self.input_dim, self.config.hidden_channels)
         self.layers = nn.ModuleList(
@@ -865,8 +591,6 @@ class DirGNNLineGraphClassifier(_ComponentEvaluationContextEdgeBudget, nn.Module
                 for _ in range(self.config.num_layers)
             ]
         )
-        # Final normalization of the Pre-LN residual stream before pooling and
-        # readout, so the heads never consume un-normalized activations.
         self.final_norm = nn.LayerNorm(self.config.hidden_channels)
         self.component_edge_pipeline = ComponentEdgePromptClassifier(
             hidden_channels=self.config.hidden_channels,
@@ -884,10 +608,6 @@ class DirGNNLineGraphClassifier(_ComponentEvaluationContextEdgeBudget, nn.Module
     def support_pool(self) -> DeepSetsPool:
         return self.component_edge_pipeline.support_pool
 
-    @property
-    def output_head(self) -> nn.Linear:
-        return self.component_edge_pipeline.classifier
-
     def _encode_graph_slice(
         self,
         node_features: Tensor,
@@ -896,14 +616,6 @@ class DirGNNLineGraphClassifier(_ComponentEvaluationContextEdgeBudget, nn.Module
         model_device = self.prompt_pool_device()
         node_features = node_features.to(device=model_device)
         edge_index = edge_index.to(device=model_device)
-        profile_mark(
-            "dirgnn line graph slice input",
-            node_features,
-            edge_index,
-            num_nodes=int(node_features.shape[0]),
-            num_edges=int(edge_index.shape[1]),
-            input_dim=int(node_features.shape[-1]),
-        )
         hidden = F.silu(self.input_projection(node_features))
         for layer in self.layers:
             hidden = layer(hidden, edge_index)
@@ -957,7 +669,7 @@ class DirGNNLineGraphClassifier(_ComponentEvaluationContextEdgeBudget, nn.Module
                 chunk_contexts * num_nodes,
                 input_dim,
             )
-            batched_edge_index = _repeat_edge_index_for_disconnected_contexts(
+            batched_edge_index = repeat_edge_index_for_disconnected_contexts(
                 edge_index,
                 num_nodes_per_context=num_nodes,
                 num_contexts=chunk_contexts,
@@ -975,34 +687,17 @@ class DirGNNLineGraphClassifier(_ComponentEvaluationContextEdgeBudget, nn.Module
     def prompt_pool_device(self) -> torch.device:
         return next(self.parameters()).device
 
-    def prompt_pool_must_preserve_full_context_batch(self) -> bool:
-        return False
-
-    def _eval_context_chunk_size(
-        self,
-        *,
-        num_contexts: int,
-        edge_index: Tensor,
-    ) -> int:
-        edge_budget = int(self.config.max_context_edges_per_batch)
-        if edge_budget <= 0:
-            edge_budget = _DEFAULT_EVAL_CONTEXT_EDGES_PER_BATCH
-        return _context_chunk_size(
-            int(num_contexts),
-            edge_counts=(int(edge_index.shape[1]),),
-            max_context_edges_per_batch=edge_budget,
-        )
-
     def prompt_pool_context_chunk_size(
         self,
         *,
         num_contexts: int,
         num_nodes: int,
         edge_index: Tensor,
+        graph_connectivity: str | None = None,
     ) -> int:
+        del graph_connectivity
         resolved_contexts = int(num_contexts)
         if resolved_contexts <= 0:
-            self._last_evaluation_context_batch_diagnostics = None
             return 1
         if self._evaluation_context_edge_budget_is_active():
             assert self._evaluation_max_context_edges_per_batch is not None
@@ -1014,26 +709,13 @@ class DirGNNLineGraphClassifier(_ComponentEvaluationContextEdgeBudget, nn.Module
                     self._evaluation_max_context_edges_per_batch
                 ),
             )
-            self._record_evaluation_context_batch_plan(
-                num_contexts=resolved_contexts,
-                budgeted_edges_per_context=message_edges,
-                contexts_per_batch=chunk_size,
-            )
             return chunk_size
-        self._last_evaluation_context_batch_diagnostics = None
-        if self.training and torch.is_grad_enabled():
-            return _context_chunk_size(
-                resolved_contexts,
-                edge_counts=(int(edge_index.shape[1]),),
-                max_context_edges_per_batch=self.config.max_context_edges_per_batch,
-            )
         del num_nodes
-        return max(
-            1,
-            self._eval_context_chunk_size(
-                num_contexts=resolved_contexts,
-                edge_index=edge_index,
-            ),
+        # A limit of zero keeps all contexts in one batch during training and evaluation.
+        return _context_chunk_size(
+            resolved_contexts,
+            edge_counts=(int(edge_index.shape[1]),),
+            max_context_edges_per_batch=int(self.config.max_context_edges_per_batch),
         )
 
     def encode_prompt_pool_context_batch(
@@ -1050,606 +732,39 @@ class DirGNNLineGraphClassifier(_ComponentEvaluationContextEdgeBudget, nn.Module
     def score_prompt_pool_hidden(self, pooled_hidden: Tensor) -> Tensor:
         return self.component_edge_pipeline.score(pooled_hidden)
 
-    def _forward_prompt_pool_4d_streamed(
-        self,
-        *,
-        dense: Tensor,
-        edge_index: Tensor,
-        position_mask: Tensor,
-        reduce: str,
-    ) -> tuple[Tensor, list[Tensor]]:
-        batch_size, num_positions, num_nodes, _ = map(int, dense.shape)
-        valid_contexts = int(position_mask.to(dtype=torch.bool).sum().item())
-        chunk_size = self.prompt_pool_context_chunk_size(
-            num_contexts=valid_contexts,
-            num_nodes=num_nodes,
-            edge_index=edge_index,
-        )
-        self.record_evaluation_context_batch_execution(
-            contexts_per_batch=chunk_size,
-        )
-        return self.prompt_pool_reducer().stream_4d_contexts(
-            dense,
-            position_mask=position_mask,
-            encode_contexts=lambda chunk: self.encode_prompt_pool_context_batch(
-                chunk,
-                edge_index,
-            ),
-            chunk_size=chunk_size,
-            target_device=self.prompt_pool_device(),
-            reduce=reduce,
-            stage_prefix="dirgnn prompt_pool streamed",
-            plan_fields={
-                "line_edges": int(edge_index.shape[1]),
-                "batch_size": batch_size,
-                "num_positions": num_positions,
-                "training": bool(self.training and torch.is_grad_enabled()),
-                **self.evaluation_context_batch_diagnostics(),
-            },
-        )
 
-    def forward_prompt_pool(
-        self,
-        prompt_pool: DensePromptPool,
-        *,
-        reduce: str = "mean",
-    ) -> tuple[Tensor, list[Tensor]]:
-        dense = prompt_pool.dense_features
-        edge_index = prompt_pool.line_graph.edge_index
-        aggregated_edge_losses: list[Tensor] = []
-        if dense.ndim == 3:
-            chunk_size = self.prompt_pool_context_chunk_size(
-                num_contexts=int(dense.shape[0]),
-                num_nodes=int(dense.shape[1]),
-                edge_index=edge_index,
-            )
-            self.record_evaluation_context_batch_execution(
-                contexts_per_batch=chunk_size,
-            )
-            hidden_states, aggregated_edge_losses = self.encode_prompt_pool_context_batch(
-                dense,
-                edge_index,
-            )
-            pooled_hidden = self.prompt_pool_reducer().pool_graph_slice_states(
-                hidden_states,
-                position_mask=None,
-                reduce=reduce,
-            )
-        elif dense.ndim == 4:
-            pooled_hidden, aggregated_edge_losses = self._forward_prompt_pool_4d_streamed(
-                dense=dense,
-                edge_index=edge_index,
-                position_mask=prompt_pool.position_mask,
-                reduce=reduce,
-            )
-        else:
-            raise ValueError(
-                "Expected DensePromptPool.dense_features with shape [B, N, F] or [B, P, N, F], "
-                f"got {tuple(dense.shape)}."
-            )
-        with profiled_stage(
-            "dirgnn prompt_pool output head",
-            pooled_hidden,
-            fields={
-                "num_nodes": int(pooled_hidden.shape[0]),
-                "hidden_dim": int(pooled_hidden.shape[-1]),
-            },
-        ):
-            logits = self.component_edge_pipeline.score(pooled_hidden)
-        return logits, aggregated_edge_losses
+class ComponentGraphDirGNNClassifier(
+    ComponentGraphEdgeReadout, DirGNNLineGraphClassifier
+):
+    """Score circuit edges with DirGNN on the component graph.
 
-
-class ComponentGraphDirGNNClassifier(DirGNNLineGraphClassifier):
-    """DirGNN over original component nodes with late ordered edge readout."""
+    An MLP on the concatenated source and target node states gives the state of each edge.
+    """
 
     def __init__(
         self,
         input_dim: int,
         config: DirGNNConfig | None = None,
+        *,
+        edge_skip_channels: int = 0,
     ) -> None:
         super().__init__(input_dim, config)
+        self.component_edge_pipeline = ComponentEdgePromptClassifier(
+            hidden_channels=self.config.hidden_channels,
+            out_channels=self.config.out_channels,
+            edge_skip_channels=edge_skip_channels,
+        )
         self.component_edge_readout = OrderedEndpointMLP(
             self.config.hidden_channels,
             dropout=self.config.dropout,
         )
 
-    @staticmethod
-    def _ordered_endpoint_states(
-        hidden: Tensor,
-        component_edge_index: Tensor,
-    ) -> tuple[Tensor, Tensor]:
-        if hidden.ndim < 2:
-            raise ValueError(
-                "Component-graph hidden states must have shape "
-                "[..., component_nodes, hidden_channels]."
-            )
-        if (
-            component_edge_index.ndim != 2
-            or int(component_edge_index.shape[0]) != 2
-        ):
-            raise ValueError(
-                "component_edge_index must have shape [2, component_edges], got "
-                f"{tuple(component_edge_index.shape)}."
-            )
-        indices = component_edge_index.to(
-            device=hidden.device,
-            dtype=torch.long,
-        )
-        return (
-            hidden.index_select(-2, indices[0]),
-            hidden.index_select(-2, indices[1]),
-        )
-
-    def _read_component_edges(
-        self,
-        hidden: Tensor,
-        component_edge_index: Tensor,
-    ) -> Tensor:
-        source, destination = self._ordered_endpoint_states(
-            hidden,
-            component_edge_index,
-        )
-        return self.component_edge_readout(source, destination)
-
-    def forward(
-        self,
-        node_features: Tensor,
-        message_edge_index: Tensor,
-        component_edge_index: Tensor,
-    ) -> tuple[Tensor, list[Tensor]]:
-        hidden, auxiliary_outputs = self._encode_graph_slice(
-            node_features,
-            message_edge_index,
-        )
-        component_edge_hidden = self._read_component_edges(
-            hidden,
-            component_edge_index,
-        )
-        return (
-            self.component_edge_pipeline.score_singleton_prompt(
-                component_edge_hidden
-            ),
-            auxiliary_outputs,
-        )
-
-    def encode_component_prompt_pool_context_batch(
+    def encode_component_node_states(
         self,
         context_features: Tensor,
         *,
         message_edge_index: Tensor,
-        component_edge_index: Tensor,
+        graph_connectivity: str | None = None,
     ) -> tuple[Tensor, list[Tensor]]:
-        hidden, auxiliary_outputs = self._encode_graph_context_batch(
-            context_features,
-            message_edge_index,
-        )
-        return (
-            self._read_component_edges(hidden, component_edge_index),
-            auxiliary_outputs,
-        )
-
-    def forward_prompt_pool(
-        self,
-        prompt_pool: DensePromptPool,
-        *,
-        reduce: str = "mean",
-    ) -> tuple[Tensor, list[Tensor]]:
-        del prompt_pool, reduce
-        raise TypeError(
-            "ComponentGraphDirGNNClassifier consumes aligned component-node "
-            "contexts through FeatureAttentionComponentGraphClassifier."
-        )
-
-
-class StructuralHeterographDirGNNClassifier(
-    _ComponentEvaluationContextEdgeBudget,
-    nn.Module,
-):
-    """Relation-aware DirGNN learner for component-edge incidence graphs."""
-
-    def __init__(
-        self,
-        input_dim: int,
-        config: DirGNNConfig | None = None,
-        *,
-        num_relations: int = 3,
-        use_node_type_embedding: bool = False,
-    ) -> None:
-        super().__init__()
-        self._initialize_evaluation_context_edge_budget()
-        self.input_dim = _coerce_positive_int("input_dim", input_dim)
-        self.config = config or DirGNNConfig()
-        self.num_relations = _coerce_positive_int("num_relations", num_relations)
-        self.use_node_type_embedding = bool(use_node_type_embedding)
-        self.node_type_embedding = (
-            nn.Embedding(NUM_STRUCTURAL_HETEROGRAPH_NODE_TYPES, self.input_dim)
-            if self.use_node_type_embedding
-            else None
-        )
-        self.input_norm = nn.LayerNorm(self.input_dim)
-        self.input_projection = nn.Linear(self.input_dim, self.config.hidden_channels)
-        self.layers = nn.ModuleList(
-            [
-                DirectedGraphConvCore(
-                    hidden_channels=self.config.hidden_channels,
-                    message_passing=RelationAwareDirGNNConv(
-                        self.config.hidden_channels,
-                        num_relations=self.num_relations,
-                        convolution=self.config.convolution,
-                    ),
-                    dropout=self.config.dropout,
-                    residual_scale_init=self.config.residual_scale_init,
-                )
-                for _ in range(self.config.num_layers)
-            ]
-        )
-        # Final normalization of the Pre-LN residual stream, shared across the
-        # single-slice and context-batch encode paths, applied before readout.
-        self.final_norm = nn.LayerNorm(self.config.hidden_channels)
-        self.component_edge_pipeline = ComponentEdgePromptClassifier(
-            hidden_channels=self.config.hidden_channels,
-            out_channels=self.config.out_channels,
-        )
-        self.component_edge_readout = IndexedComponentEdgeReadout(
-            self.config.hidden_channels
-        )
-
-    @property
-    def position_pool(self) -> DeepSetsPool:
-        return self.component_edge_pipeline.position_pool
-
-    @property
-    def support_pool(self) -> DeepSetsPool:
-        return self.component_edge_pipeline.support_pool
-
-    @property
-    def output_head(self) -> nn.Linear:
-        return self.component_edge_pipeline.classifier
-
-    def _relation_edge_indices(
-        self,
-        structural_graph: StructuralHeterograph,
-        *,
-        device: torch.device,
-    ) -> tuple[Tensor, ...]:
-        relation_edge_indices = structural_graph.relation_edge_indices
-        if len(relation_edge_indices) != self.num_relations:
-            raise ValueError(
-                "Structural DirGNN received the wrong canonical relation count: "
-                f"expected {self.num_relations}, got {len(relation_edge_indices)}."
-            )
-        return tuple(
-            edge_index.to(device=device)
-            for edge_index in relation_edge_indices
-        )
-
-    def _initialize_graph_slice(
-        self,
-        structural_graph: StructuralHeterograph,
-        node_features: Tensor,
-        edge_features: Tensor,
-    ) -> Tensor:
-        total_nodes = int(structural_graph.num_nodes)
-        initialized = torch.zeros(
-            (total_nodes, self.input_dim),
-            dtype=node_features.dtype,
-            device=node_features.device,
-        )
-        initialized[structural_graph.original_node_indices.to(device=node_features.device)] = (
-            node_features
-        )
-        initialized[structural_graph.edge_node_indices.to(device=node_features.device)] = (
-            edge_features
-        )
-        if self.node_type_embedding is not None:
-            type_ids = structural_graph.node_type_ids.to(device=node_features.device)
-            initialized = initialized + self.node_type_embedding(type_ids)
-        return self.input_norm(initialized)
-
-    def _initialize_graph_context_batch(
-        self,
-        structural_graph: StructuralHeterograph,
-        node_features: Tensor,
-        edge_features: Tensor,
-    ) -> Tensor:
-        if node_features.ndim != 3 or edge_features.ndim != 3:
-            raise ValueError(
-                "Expected component-edge incidence context features with shapes [C, N_original, D] "
-                f"and [C, N_edge, D], got {tuple(node_features.shape)} and "
-                f"{tuple(edge_features.shape)}."
-            )
-        if int(node_features.shape[0]) != int(edge_features.shape[0]):
-            raise ValueError(
-                "Component-edge incidence node and edge context batches must share context count, "
-                f"got {tuple(node_features.shape)} and {tuple(edge_features.shape)}."
-            )
-        num_contexts = int(node_features.shape[0])
-        total_nodes = int(structural_graph.num_nodes)
-        initialized = torch.zeros(
-            (num_contexts, total_nodes, self.input_dim),
-            dtype=node_features.dtype,
-            device=node_features.device,
-        )
-        original_indices = structural_graph.original_node_indices.to(device=node_features.device)
-        edge_indices = structural_graph.edge_node_indices.to(device=node_features.device)
-        initialized[:, original_indices] = node_features
-        initialized[:, edge_indices] = edge_features
-        if self.node_type_embedding is not None:
-            type_ids = structural_graph.node_type_ids.to(device=node_features.device)
-            initialized = initialized + self.node_type_embedding(type_ids).unsqueeze(0)
-        return self.input_norm(initialized)
-
-    def _encode_structural_graph_slice(
-        self,
-        structural_graph: StructuralHeterograph,
-        node_features: Tensor,
-        edge_features: Tensor,
-    ) -> tuple[Tensor, list[Tensor]]:
-        model_device = self.prompt_pool_device()
-        node_features = node_features.to(device=model_device)
-        edge_features = edge_features.to(device=model_device)
-        graph_slice = self._initialize_graph_slice(
-            structural_graph,
-            node_features,
-            edge_features,
-        )
-        relation_edge_indices = self._relation_edge_indices(
-            structural_graph,
-            device=graph_slice.device,
-        )
-        hidden = F.silu(self.input_projection(graph_slice))
-        for layer in self.layers:
-            hidden = layer(hidden, relation_edge_indices)
-        hidden = self.final_norm(hidden)
-        return hidden, []
-
-    def _encode_structural_graph_context_batch(
-        self,
-        structural_graph: StructuralHeterograph,
-        node_features: Tensor,
-        edge_features: Tensor,
-    ) -> tuple[Tensor, list[Tensor]]:
-        model_device = self.prompt_pool_device()
-        node_features = node_features.to(device=model_device)
-        edge_features = edge_features.to(device=model_device)
-        if node_features.ndim != 3 or edge_features.ndim != 3:
-            raise ValueError(
-                "Expected component-edge incidence context features with shapes [C, N_original, D] "
-                f"and [C, N_edge, D], got {tuple(node_features.shape)} and "
-                f"{tuple(edge_features.shape)}."
-            )
-        num_contexts = int(node_features.shape[0])
-        total_nodes = int(structural_graph.num_nodes)
-        if num_contexts == 0:
-            return (
-                node_features.new_zeros(
-                    (0, total_nodes, int(self.config.hidden_channels)),
-                    device=model_device,
-                ),
-                [],
-            )
-        relation_edge_indices_base = self._relation_edge_indices(
-            structural_graph,
-            device=model_device,
-        )
-        effective_message_edge_count = 2 * sum(
-            int(edge_index.shape[1]) for edge_index in relation_edge_indices_base
-        )
-        chunk_size = _context_chunk_size(
-            num_contexts,
-            edge_counts=(effective_message_edge_count,),
-            max_context_edges_per_batch=self._context_edge_budget_for_encoding(),
-        )
-        hidden_chunks: list[Tensor] = []
-        for start in range(0, num_contexts, chunk_size):
-            end = min(start + chunk_size, num_contexts)
-            chunk_contexts = int(end - start)
-            graph_contexts = self._initialize_graph_context_batch(
-                structural_graph,
-                node_features[start:end],
-                edge_features[start:end],
-            )
-            flat_graph = graph_contexts.reshape(chunk_contexts * total_nodes, self.input_dim)
-            relation_edge_indices = tuple(
-                _repeat_edge_index_for_disconnected_contexts(
-                    relation_edge_index,
-                    num_nodes_per_context=total_nodes,
-                    num_contexts=chunk_contexts,
-                    device=model_device,
-                )
-                for relation_edge_index in relation_edge_indices_base
-            )
-            hidden = F.silu(self.input_projection(flat_graph))
-            for layer in self.layers:
-                hidden = layer(hidden, relation_edge_indices)
-            hidden = self.final_norm(hidden)
-            hidden_chunks.append(
-                hidden.reshape(chunk_contexts, total_nodes, int(hidden.shape[-1]))
-            )
-        return torch.cat(hidden_chunks, dim=0), []
-
-    def prompt_pool_reducer(self) -> PromptPoolDeepSetsReducer:
-        return self.component_edge_pipeline.prompt_pool_reducer()
-
-    def prompt_pool_device(self) -> torch.device:
-        return next(self.parameters()).device
-
-    def prompt_pool_must_preserve_full_context_batch(self) -> bool:
-        return False
-
-    def prompt_pool_context_chunk_size(
-        self,
-        *,
-        num_contexts: int,
-        structural_graph: StructuralHeterograph,
-    ) -> int:
-        resolved_contexts = int(num_contexts)
-        if resolved_contexts <= 0:
-            self._last_evaluation_context_batch_diagnostics = None
-            return 1
-        effective_message_edge_count = 2 * int(structural_graph.edge_index.shape[1])
-        if self._evaluation_context_edge_budget_is_active():
-            assert self._evaluation_max_context_edges_per_batch is not None
-            chunk_size = _context_chunk_size(
-                resolved_contexts,
-                edge_counts=(effective_message_edge_count,),
-                max_context_edges_per_batch=(
-                    self._evaluation_max_context_edges_per_batch
-                ),
-            )
-            self._record_evaluation_context_batch_plan(
-                num_contexts=resolved_contexts,
-                budgeted_edges_per_context=effective_message_edge_count,
-                contexts_per_batch=chunk_size,
-            )
-            return chunk_size
-        self._last_evaluation_context_batch_diagnostics = None
-        edge_budget = (
-            int(self.config.max_context_edges_per_batch)
-            if self.training and torch.is_grad_enabled()
-            else (
-                int(self.config.max_context_edges_per_batch)
-                if int(self.config.max_context_edges_per_batch) > 0
-                else _DEFAULT_EVAL_CONTEXT_EDGES_PER_BATCH
-            )
-        )
-        return _context_chunk_size(
-            resolved_contexts,
-            edge_counts=(effective_message_edge_count,),
-            max_context_edges_per_batch=edge_budget,
-        )
-
-    def encode_structural_prompt_pool_context_batch(
-        self,
-        structural_graph: StructuralHeterograph,
-        node_features: Tensor,
-        edge_features: Tensor,
-    ) -> tuple[Tensor, list[Tensor]]:
-        hidden, auxiliary_outputs = self._encode_structural_graph_context_batch(
-            structural_graph,
-            node_features,
-            edge_features,
-        )
-        return self.component_edge_readout(
-            hidden,
-            component_edge_indices=structural_graph.edge_node_indices,
-        ), auxiliary_outputs
-
-    def score_prompt_pool_hidden(
-        self,
-        pooled_hidden: Tensor,
-    ) -> Tensor:
-        return self.component_edge_pipeline.score(pooled_hidden)
-
-    def forward_structural_heterograph_prompt_features(
-        self,
-        *,
-        structural_graph: StructuralHeterograph,
-        node_features: Tensor,
-        edge_features: Tensor,
-        position_mask: Tensor,
-        reduce: str = "mean",
-    ) -> tuple[Tensor, list[Tensor]]:
-        if node_features.ndim != 4 or edge_features.ndim != 4:
-            raise ValueError(
-                "StructuralHeterographDirGNNClassifier expects node and edge features with shape [B, P, N, D]."
-            )
-        batch_size, num_positions = map(int, node_features.shape[:2])
-        flat_node_features = node_features.reshape(
-            batch_size * num_positions,
-            node_features.shape[2],
-            node_features.shape[3],
-        )
-        flat_edge_features = edge_features.reshape(
-            batch_size * num_positions,
-            edge_features.shape[2],
-            edge_features.shape[3],
-        )
-        feature_index_device = flat_node_features.device
-        valid_contexts = int(position_mask.to(dtype=torch.bool).sum().item())
-        chunk_size = self.prompt_pool_context_chunk_size(
-            num_contexts=valid_contexts,
-            structural_graph=structural_graph,
-        )
-        self.record_evaluation_context_batch_execution(
-            contexts_per_batch=chunk_size,
-        )
-
-        def _encode_context_indices(context_indices: Tensor) -> tuple[Tensor, list[Tensor]]:
-            resolved_indices = context_indices.to(
-                device=feature_index_device,
-                dtype=torch.long,
-            )
-            return self.encode_structural_prompt_pool_context_batch(
-                structural_graph,
-                flat_node_features.index_select(0, resolved_indices),
-                flat_edge_features.index_select(0, resolved_indices),
-            )
-
-        pooled_hidden, auxiliary_outputs = self.prompt_pool_reducer().stream_context_indices(
-            position_mask=position_mask,
-            encode_context_indices=_encode_context_indices,
-            chunk_size=chunk_size,
-            target_device=self.prompt_pool_device(),
-            reduce=reduce,
-            num_nodes=int(structural_graph.num_edge_nodes),
-            stage_prefix="dirgnn structural prompt streamed",
-            plan_fields={
-                "num_original_nodes": int(structural_graph.num_original_nodes),
-                "num_edge_nodes": int(structural_graph.num_edge_nodes),
-                "message_edges": 2 * int(structural_graph.edge_index.shape[1]),
-                "batch_size": batch_size,
-                "num_positions": num_positions,
-                "training": bool(self.training and torch.is_grad_enabled()),
-                **self.evaluation_context_batch_diagnostics(),
-            },
-        )
-        return (
-            self.score_prompt_pool_hidden(pooled_hidden),
-            list(auxiliary_outputs),
-        )
-
-
-__all__ = [
-    "ComponentGraphDirGNNClassifier",
-    "DEFAULT_RESIDUAL_SCALE_INIT",
-    "DIRGNN_AGGREGATION",
-    "DIRGNN_DIRECTION_ALPHA",
-    "DIRGNN_EDGE_WEIGHT_POLICY",
-    "DIRGNN_CONVOLUTION_CHOICES",
-    "DIRGNN_CONVOLUTION_GAT",
-    "DIRGNN_CONVOLUTION_GCN",
-    "DIRGNN_CONVOLUTION_GRAPHCONV",
-    "DIRGNN_CONVOLUTION_SAGE",
-    "DIRGNN_GAT_ADD_SELF_LOOPS",
-    "DIRGNN_GAT_ATTENTION_DROPOUT",
-    "DIRGNN_GAT_CONCAT",
-    "DIRGNN_GAT_EDGE_DIM",
-    "DIRGNN_GAT_HEADS",
-    "DIRGNN_GAT_NEGATIVE_SLOPE",
-    "DIRGNN_GAT_OPERATOR_ID",
-    "DIRGNN_GAT_RESIDUAL",
-    "DIRGNN_GCN_ADD_SELF_LOOPS",
-    "DIRGNN_GCN_CACHED",
-    "DIRGNN_GCN_FLOW",
-    "DIRGNN_GCN_IMPROVED",
-    "DIRGNN_GCN_NORMALIZATION",
-    "DIRGNN_GCN_OPERATOR_ID",
-    "DIRGNN_NEIGHBOR_BIAS",
-    "DIRGNN_OPERATOR_ID",
-    "DIRGNN_RELATION_POLICY",
-    "DIRGNN_ROOT_BIAS",
-    "DIRGNN_ROOT_POLICY",
-    "DIRGNN_SAGE_AGGREGATION",
-    "DIRGNN_SAGE_NORMALIZE",
-    "DIRGNN_SAGE_OPERATOR_ID",
-    "DIRGNN_SAGE_PROJECT",
-    "DIRGNN_SAGE_ROOT_WEIGHT",
-    "DirGNNConfig",
-    "DirGNNLineGraphClassifier",
-    "DirectedGraphConvCore",
-    "RelationAwareDirGNNConv",
-    "StructuralHeterographDirGNNClassifier",
-    "WeightedDirGNNConv",
-    "normalize_dirgnn_convolution",
-]
+        del graph_connectivity
+        return self._encode_graph_context_batch(context_features, message_edge_index)

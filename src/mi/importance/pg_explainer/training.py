@@ -1,34 +1,28 @@
-"""Target-local PGExplainer optimization independent of benchmark adapters."""
+"""Train PGExplainer on one case."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Sequence
 
 import torch
 from torch import Tensor
 
+from mi.importance.differentiable_masking import DifferentiableMaskBatch
 from mi.importance.pg_explainer.adapter import (
     CircuitLossMetrics,
     CircuitPGExplainer,
-    MaskedForward,
     WeightedKeepMaskFaithfulness,
     prediction_preservation_loss,
 )
 from mi.importance.pg_explainer.config import PGExplainerConfig
 
-
-@dataclass(frozen=True)
-class PGTrainingBatch:
-    """One target-case batch and its clean prediction target."""
-
-    masked_forward: MaskedForward
-    clean_logits: Tensor
+PGTrainingBatch = DifferentiableMaskBatch
 
 
 @dataclass(frozen=True)
 class PGTrainingStep:
-    """One optimizer-step record."""
+    """Loss values of one optimizer step."""
 
     epoch: int
     metrics: CircuitLossMetrics
@@ -36,7 +30,7 @@ class PGTrainingStep:
 
 @dataclass
 class TargetLocalPGFit:
-    """Completed fresh target-local scorer fit."""
+    """PGExplainer fitted to one case."""
 
     explainer: CircuitPGExplainer
     config: PGExplainerConfig
@@ -48,8 +42,7 @@ class TargetLocalPGFit:
 def _validate_edge_features(edge_features: Tensor) -> None:
     if edge_features.ndim != 2:
         raise ValueError(
-            "edge_features must have shape [E, D], "
-            f"got {tuple(edge_features.shape)}."
+            f"edge_features must have shape [E, D], got {tuple(edge_features.shape)}."
         )
     if edge_features.shape[0] == 0 or edge_features.shape[1] == 0:
         raise ValueError("edge_features must contain edges and features.")
@@ -65,37 +58,35 @@ def _validate_batches(
     expected_device: torch.device,
 ) -> None:
     if not batches:
-        raise ValueError("at least one PG training batch is required.")
+        raise ValueError("Expected at least one PGExplainer training batch.")
     output_size: int | None = None
     for batch_index, batch in enumerate(batches):
         if not callable(batch.masked_forward):
-            raise TypeError(f"batch {batch_index} masked_forward must be callable.")
+            raise TypeError(f"Batch {batch_index} masked_forward must be callable.")
         if not batch.clean_logits.is_floating_point():
-            raise TypeError(
-                f"batch {batch_index} clean_logits must be floating point."
-            )
+            raise TypeError(f"Batch {batch_index} clean_logits must be floating point.")
         if batch.clean_logits.ndim != 2 or batch.clean_logits.shape[0] == 0:
             raise ValueError(
-                f"batch {batch_index} clean_logits must be a filtered non-empty "
+                f"Batch {batch_index} clean_logits must be a non-empty "
                 f"[N, V] tensor, got {tuple(batch.clean_logits.shape)}."
             )
         if batch.clean_logits.shape[1] == 0:
             raise ValueError(
-                f"batch {batch_index} clean_logits must contain output values."
+                f"Batch {batch_index} clean_logits must contain output values."
             )
         if batch.clean_logits.device != expected_device:
             raise ValueError(
-                f"batch {batch_index} clean_logits are on "
+                f"Batch {batch_index} clean_logits are on "
                 f"{batch.clean_logits.device}, expected {expected_device}."
             )
         if not bool(torch.isfinite(batch.clean_logits).all()):
-            raise ValueError(f"batch {batch_index} clean_logits must be finite.")
+            raise ValueError(f"Batch {batch_index} clean_logits must be finite.")
         if output_size is None:
             output_size = batch.clean_logits.shape[1]
         elif batch.clean_logits.shape[1] != output_size:
             raise ValueError(
-                "all PG training batches must have the same output size; "
-                f"batch {batch_index} has {batch.clean_logits.shape[1]}, "
+                "All PGExplainer training batches must have the same output size. "
+                f"Batch {batch_index} has {batch.clean_logits.shape[1]}, "
                 f"expected {output_size}."
             )
 
@@ -107,12 +98,11 @@ def fit_target_local_pgexplainer(
     config: PGExplainerConfig,
     training_seed: int,
 ) -> TargetLocalPGFit:
-    """Train one fresh PG scorer using only one target case's valid positions.
+    """Train PGExplainer on the training batches of one case.
 
-    Each epoch samples one global keep mask and performs exactly one optimizer
-    update.
-    Batches are only a memory partition: their KL terms are weighted by valid
-    positions so changing the partition does not change the objective.
+    Each epoch samples one keep mask and takes one optimizer step.
+    The function weights the loss of each batch by its number of output rows, so the
+    objective does not depend on how the examples are split into batches.
     """
     if isinstance(training_seed, bool) or not isinstance(training_seed, int):
         raise TypeError("training_seed must be an integer.")
@@ -175,11 +165,9 @@ def fit_target_local_pgexplainer(
 
         scores = explainer.edge_scores(frozen_edge_features)
         if scores.shape != (edge_features.shape[0],):
-            raise RuntimeError(
-                "target-local PG fit did not emit one score per edge."
-            )
+            raise RuntimeError("PGExplainer fit did not return one score per edge.")
         if not bool(torch.isfinite(scores).all()):
-            raise FloatingPointError("target-local PG fit emitted non-finite scores.")
+            raise FloatingPointError("PGExplainer fit returned non-finite scores.")
         stored_scores = scores.detach().cpu().clone()
 
     return TargetLocalPGFit(

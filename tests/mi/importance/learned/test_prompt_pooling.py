@@ -56,7 +56,9 @@ def test_deepsets_prompt_pool_mean_is_nested_not_global_mean() -> None:
     assert not torch.allclose(pooled, torch.tensor([[2.5]]))
 
 
-def test_deepsets_prompt_pool_excludes_empty_support_examples() -> None:
+def test_deepsets_prompt_pool_excludes_empty_support_examples(
+    stream_context_features,
+) -> None:
     reducer = _identity_reducer(feature_dim=1)
     slice_states = torch.tensor(
         [
@@ -87,7 +89,8 @@ def test_deepsets_prompt_pool_excludes_empty_support_examples() -> None:
         position_mask=position_mask,
         reduce="mean",
     )
-    streamed, _ = reducer.stream_4d_contexts(
+    streamed, _ = stream_context_features(
+        reducer,
         slice_states,
         position_mask=position_mask,
         encode_contexts=lambda context_chunk: (context_chunk, []),
@@ -100,7 +103,9 @@ def test_deepsets_prompt_pool_excludes_empty_support_examples() -> None:
     torch.testing.assert_close(streamed, torch.tensor([[20.0]]))
 
 
-def test_deepsets_prompt_pool_ignores_nonfinite_masked_positions() -> None:
+def test_deepsets_prompt_pool_ignores_nonfinite_masked_positions(
+    stream_context_features,
+) -> None:
     reducer = _identity_reducer(feature_dim=1)
     slice_states = torch.tensor(
         [
@@ -126,7 +131,8 @@ def test_deepsets_prompt_pool_ignores_nonfinite_masked_positions() -> None:
         position_mask=position_mask,
         reduce="mean",
     )
-    streamed, _ = reducer.stream_4d_contexts(
+    streamed, _ = stream_context_features(
+        reducer,
         slice_states,
         position_mask=position_mask,
         encode_contexts=lambda context_chunk: (context_chunk, []),
@@ -139,7 +145,9 @@ def test_deepsets_prompt_pool_ignores_nonfinite_masked_positions() -> None:
     torch.testing.assert_close(streamed, torch.tensor([[15.0]]))
 
 
-def test_deepsets_prompt_pool_treats_position_mask_as_boolean_validity() -> None:
+def test_deepsets_prompt_pool_treats_position_mask_as_boolean_validity(
+    stream_context_features,
+) -> None:
     reducer = _identity_reducer(feature_dim=1)
     slice_states = torch.tensor(
         [
@@ -156,7 +164,8 @@ def test_deepsets_prompt_pool_treats_position_mask_as_boolean_validity() -> None
         position_mask=position_mask,
         reduce="mean",
     )
-    streamed, _ = reducer.stream_4d_contexts(
+    streamed, _ = stream_context_features(
+        reducer,
         slice_states,
         position_mask=position_mask,
         encode_contexts=lambda context_chunk: (context_chunk, []),
@@ -170,16 +179,20 @@ def test_deepsets_prompt_pool_treats_position_mask_as_boolean_validity() -> None
 
 
 def test_deepsets_pool_backend_imports_preserve_class_identity() -> None:
-    from mi.importance.learned.backends import DeepSetsPool as BackendsDeepSetsPool
     from mi.importance.learned.backends.dagformer_adapter import (
         DeepSetsPool as AdapterDeepSetsPool,
+    )
+    from mi.importance.learned.prompt_pooling import (
+        DeepSetsPool as BackendsDeepSetsPool,
     )
 
     assert BackendsDeepSetsPool is DeepSetsPool
     assert AdapterDeepSetsPool is DeepSetsPool
 
 
-def test_streamed_deepsets_prompt_pool_matches_materialized_mean_and_sum() -> None:
+def test_streamed_deepsets_prompt_pool_matches_materialized_mean_and_sum(
+    stream_context_features,
+) -> None:
     torch.manual_seed(7)
     reducer = PromptPoolDeepSetsReducer(
         position_pool=DeepSetsPool(2),
@@ -206,7 +219,8 @@ def test_streamed_deepsets_prompt_pool_matches_materialized_mean_and_sum() -> No
             position_mask=position_mask,
             reduce=reduce,
         )
-        streamed, auxiliary_outputs = reducer.stream_4d_contexts(
+        streamed, auxiliary_outputs = stream_context_features(
+            reducer,
             slice_states,
             position_mask=position_mask,
             encode_contexts=_encode_contexts,
@@ -220,7 +234,9 @@ def test_streamed_deepsets_prompt_pool_matches_materialized_mean_and_sum() -> No
         assert [int(value.item()) for value in auxiliary_outputs] == [2, 2, 1]
 
 
-def test_streamed_deepsets_prompt_pool_matches_materialized_gradients() -> None:
+def test_streamed_deepsets_prompt_pool_matches_materialized_gradients(
+    stream_context_features,
+) -> None:
     torch.manual_seed(11)
     materialized_reducer = PromptPoolDeepSetsReducer(
         position_pool=DeepSetsPool(3),
@@ -251,7 +267,8 @@ def test_streamed_deepsets_prompt_pool_matches_materialized_gradients() -> None:
         position_mask=position_mask,
         reduce="mean",
     )
-    streamed, auxiliary_outputs = streamed_reducer.stream_4d_contexts(
+    streamed, auxiliary_outputs = stream_context_features(
+        streamed_reducer,
         streamed_states,
         position_mask=position_mask,
         encode_contexts=lambda context_chunk: (context_chunk, []),
@@ -277,7 +294,9 @@ def test_streamed_deepsets_prompt_pool_matches_materialized_gradients() -> None:
         torch.testing.assert_close(streamed_parameter.grad, materialized_parameter.grad)
 
 
-def test_streamed_deepsets_prompt_pool_handles_chunk_split_inside_example() -> None:
+def test_streamed_deepsets_prompt_pool_handles_chunk_split_inside_example(
+    stream_context_features,
+) -> None:
     reducer = _identity_reducer(feature_dim=1)
     slice_states = torch.tensor(
         [
@@ -300,7 +319,8 @@ def test_streamed_deepsets_prompt_pool_handles_chunk_split_inside_example() -> N
         ]
     )
 
-    streamed, _ = reducer.stream_4d_contexts(
+    streamed, _ = stream_context_features(
+        reducer,
         slice_states,
         position_mask=position_mask,
         encode_contexts=lambda context_chunk: (context_chunk, []),
@@ -312,7 +332,9 @@ def test_streamed_deepsets_prompt_pool_handles_chunk_split_inside_example() -> N
     torch.testing.assert_close(streamed, torch.tensor([[9.0]]))
 
 
-def test_streamed_deepsets_prompt_pool_empty_mask_matches_materialized() -> None:
+def test_streamed_deepsets_prompt_pool_empty_mask_matches_materialized(
+    stream_context_features,
+) -> None:
     reducer = PromptPoolDeepSetsReducer(
         position_pool=DeepSetsPool(2),
         support_pool=DeepSetsPool(2),
@@ -325,7 +347,8 @@ def test_streamed_deepsets_prompt_pool_empty_mask_matches_materialized() -> None
         position_mask=position_mask,
         reduce="mean",
     )
-    streamed, auxiliary_outputs = reducer.stream_4d_contexts(
+    streamed, auxiliary_outputs = stream_context_features(
+        reducer,
         slice_states,
         position_mask=position_mask,
         encode_contexts=lambda context_chunk: (context_chunk, []),

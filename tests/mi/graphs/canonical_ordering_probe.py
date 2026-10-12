@@ -1,15 +1,14 @@
-"""Shared fixture and child-process probe for AutoCircuit graph ordering tests."""
+"""Fixture and subprocess check for the auto-circuit graph ordering tests."""
 
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Sequence
 from unittest.mock import patch
 
 import torch
-
 from auto_circuit.types import DestNode, Edge, SrcNode
 
 import mi.graphs.from_auto_circuit as graph_module
@@ -19,7 +18,6 @@ from mi.graphs.raw_graph_artifact import raw_graph_artifact_hash
 
 @dataclass(frozen=True)
 class CanonicalOrderingFixture:
-
     sources: tuple[SrcNode, ...]
     destinations: tuple[DestNode, ...]
     edges: tuple[Edge, ...]
@@ -29,7 +27,7 @@ class CanonicalOrderingFixture:
 
 
 class _PermutedSet(set):
-    """Set-valued fixture with a caller-controlled iteration order."""
+    """Set that iterates in the order its values were passed."""
 
     def __init__(self, values):
         ordered_values = tuple(values)
@@ -122,7 +120,7 @@ def build_ordering_fixture_graph(
     destination_order: Sequence[int] | None = None,
     edge_order: Sequence[int] | None = None,
 ) -> CircuitGraphData:
-    """Build the shared fixture with native sets or explicit set iteration orders."""
+    """Build the fixture graph, iterating each set in Python order or in the given order."""
     model = SimpleNamespace(
         srcs=_ordered_or_native_set(fixture.sources, source_order),
         dests=_ordered_or_native_set(fixture.destinations, destination_order),
@@ -208,7 +206,7 @@ def _edge_identity(edge: Edge) -> list[object]:
 
 
 def canonical_ordering_probe_output() -> dict[str, object]:
-    """Build with native sets and return every ordering-sensitive output."""
+    """Build the fixture graph with Python sets and return every output that depends on order."""
     fixture = canonical_ordering_fixture()
     graph_data = build_ordering_fixture_graph(fixture)
     raw_payload = fixture_raw_graph_payload(graph_data, fixture)

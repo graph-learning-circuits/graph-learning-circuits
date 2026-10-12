@@ -1,0 +1,1105 @@
+{
+  "schema_version": 4,
+  "manifest_id": "raw_graph_hpo",
+  "protocol": {
+    "grid_search_profile": "full",
+    "default_hpo_profile": "screening",
+    "hpo_seeds": [
+      0
+    ],
+    "post_hpo_seeds": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    "selection_scope": "per_arm",
+    "promotion_eligibility": "per_arm",
+    "selection_metric": {
+      "name": "official_interpbench_promoted_edge_auroc",
+      "direction": "max"
+    },
+    "selected_step_field": "selected_common_step",
+    "tie_break_rule": {
+      "primary": "selection_metric",
+      "primary_direction": "max",
+      "secondary": "config_idx",
+      "secondary_order": "ascending",
+      "tertiary": "canonical_config_content_sha256",
+      "tertiary_order": "ascending"
+    }
+  },
+  "hpo_profiles": {
+    "full": {
+      "fold_count": 5,
+      "row_indices_by_backend": {
+        "dagformer": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29,
+          30,
+          31,
+          32,
+          33,
+          34,
+          35,
+          36,
+          37,
+          38,
+          39,
+          40,
+          41,
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51,
+          52,
+          53,
+          54,
+          55,
+          56,
+          57,
+          58,
+          59,
+          60,
+          61,
+          62,
+          63,
+          64,
+          65,
+          66,
+          67,
+          68,
+          69,
+          70,
+          71,
+          72,
+          73,
+          74,
+          75,
+          76,
+          77,
+          78,
+          79,
+          80,
+          81,
+          82,
+          83,
+          84,
+          85,
+          86,
+          87,
+          88,
+          89,
+          90,
+          91,
+          92,
+          93,
+          94,
+          95
+        ],
+        "dirgnn": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29,
+          30,
+          31,
+          32,
+          33,
+          34,
+          35,
+          36,
+          37,
+          38,
+          39,
+          40,
+          41,
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51,
+          52,
+          53,
+          54,
+          55,
+          56,
+          57,
+          58,
+          59,
+          60,
+          61,
+          62,
+          63,
+          64,
+          65,
+          66,
+          67,
+          68,
+          69,
+          70,
+          71,
+          72,
+          73,
+          74,
+          75,
+          76,
+          77,
+          78,
+          79,
+          80,
+          81,
+          82,
+          83,
+          84,
+          85,
+          86,
+          87,
+          88,
+          89,
+          90,
+          91,
+          92,
+          93,
+          94,
+          95
+        ]
+      },
+      "design": {
+        "kind": "exhaustive_cartesian_grid",
+        "shared_across_sibling_arms": true
+      }
+    },
+    "screening": {
+      "fold_count": 5,
+      "row_indices_by_backend": {
+        "dagformer": [
+          0,
+          6,
+          11,
+          18,
+          21,
+          25,
+          31,
+          34,
+          36,
+          51,
+          53,
+          56,
+          62,
+          85,
+          89,
+          90,
+          92,
+          95
+        ],
+        "dirgnn": [
+          2,
+          11,
+          12,
+          16,
+          29,
+          30,
+          32,
+          39,
+          44,
+          51,
+          54,
+          63,
+          65,
+          68,
+          73,
+          85,
+          90,
+          95
+        ]
+      },
+      "design": {
+        "kind": "predeclared_balanced_maximin_categorical",
+        "shared_across_sibling_arms": true,
+        "minimum_pairwise_factor_distance": 2,
+        "marginal_level_counts": {
+          "dagformer": {
+            "learning_rate": [
+              6,
+              6,
+              6
+            ],
+            "weight_decay": [
+              9,
+              9
+            ],
+            "hidden_dim": [
+              9,
+              9
+            ],
+            "num_layers": [
+              9,
+              9
+            ],
+            "num_heads": [
+              9,
+              9
+            ],
+            "dropout": [
+              9,
+              9
+            ]
+          },
+          "dirgnn": {
+            "learning_rate": [
+              6,
+              6,
+              6
+            ],
+            "weight_decay": [
+              9,
+              9
+            ],
+            "hidden_dim": [
+              9,
+              9
+            ],
+            "num_layers": [
+              4,
+              4,
+              5,
+              5
+            ],
+            "dropout": [
+              9,
+              9
+            ]
+          }
+        }
+      }
+    }
+  },
+  "split": {
+    "path": "config/splits/split_b/record.json",
+    "name": "interpbench_diverse_behavioral_five_fold_split",
+    "version": 4,
+    "n_folds": 5,
+    "purpose": "training_grouped_cv_and_leakage_prevention_only"
+  },
+  "evaluation_inventory": {
+    "path": "config/splits/split_b/record.json",
+    "name": "heldout_split_b",
+    "version": 4,
+    "case_count": 16
+  },
+  "primary_grids": {
+    "dagformer": {
+      "learning_rate": [
+        0.0001,
+        0.0003,
+        0.001
+      ],
+      "weight_decay": [
+        0.0,
+        0.0001
+      ],
+      "hidden_dim": [
+        64,
+        128
+      ],
+      "num_layers": [
+        2,
+        3
+      ],
+      "num_heads": [
+        4,
+        8
+      ],
+      "dropout": [
+        0.0,
+        0.1
+      ]
+    },
+    "dirgnn": {
+      "learning_rate": [
+        0.0001,
+        0.0003,
+        0.001
+      ],
+      "weight_decay": [
+        0.0,
+        0.0001
+      ],
+      "hidden_dim": [
+        64,
+        128
+      ],
+      "num_layers": [
+        2,
+        3,
+        4,
+        6
+      ],
+      "dropout": [
+        0.0,
+        0.1
+      ]
+    }
+  },
+  "operator_contracts": {
+    "quadratic": {
+      "hpo_config": {},
+      "fixed_runtime_config": {},
+      "semantic_contract": {
+        "operator_contract_version": 1,
+        "upstream_commit": "a8be0672eb09f5cfc31677d644b584474011ff7e",
+        "implementation": "self-citation/dag_transformer.GraphTransformer",
+        "attention_operator": "official_sparse_multi_head_softmax",
+        "head_dimension_policy": "hidden_channels_divided_across_num_heads",
+        "normalization_policy": {
+          "observed_connectivity": true,
+          "no_edges": true,
+          "fully_connected": true,
+          "rationale": "official_training_batchnorm_with_adjacency_only_connectivity_controls"
+        }
+      }
+    },
+    "dirgnn": {
+      "implementation": "torch_geometric.nn.DirGNNConv(GraphConv)"
+    },
+    "dirgnn_gcn": {
+      "implementation": "torch_geometric.nn.DirGNNConv(GCNConv)",
+      "hpo_config": {
+        "dirgnn_convolution": "gcn"
+      },
+      "semantic_contract": {
+        "operator_identity": "pyg_dirgnn_gcnconv",
+        "normalization": "source_outdegree_target_indegree_symmetric_per_directed_branch",
+        "add_self_loops": false,
+        "cached": false,
+        "improved": false,
+        "flow": "source_to_target"
+      }
+    },
+    "dirgnn_sage": {
+      "implementation": "torch_geometric.nn.DirGNNConv(SAGEConv)",
+      "hpo_config": {
+        "dirgnn_convolution": "sage"
+      },
+      "semantic_contract": {
+        "operator_identity": "pyg_dirgnn_sageconv",
+        "aggregation": "mean",
+        "branch_root_weight": false,
+        "project": false,
+        "normalize": false,
+        "neighbor_bias": false,
+        "root_policy": "one_shared_root"
+      }
+    },
+    "dirgnn_gat": {
+      "implementation": "torch_geometric.nn.DirGNNConv(GATConv)",
+      "hpo_config": {
+        "dirgnn_convolution": "gat"
+      },
+      "semantic_contract": {
+        "operator_identity": "pyg_dirgnn_gatconv",
+        "heads": 4,
+        "concat": true,
+        "per_head_out_channels": "hidden_channels_divided_by_heads",
+        "total_out_channels": "hidden_channels",
+        "add_self_loops": false,
+        "attention_dropout": 0.0,
+        "edge_dim": null,
+        "neighbor_bias": false,
+        "residual": false,
+        "negative_slope": 0.2,
+        "root_policy": "one_shared_root"
+      }
+    }
+  },
+  "arms": [
+    {
+      "name": "feature_attention_raw_line_dirgnn",
+      "grid": "dirgnn",
+      "operator": "dirgnn",
+      "promotion_eligible": true,
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "line_digraph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "observed_connectivity"
+      }
+    },
+    {
+      "name": "feature_attention_raw_line_dirgnn_qkv_separate",
+      "grid": "dirgnn",
+      "operator": "dirgnn",
+      "promotion_eligible": true,
+      "training_qkv_targets": "separate",
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "line_digraph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "observed_connectivity"
+      }
+    },
+    {
+      "name": "feature_attention_raw_line_dirgnn_no_edges",
+      "grid": "dirgnn",
+      "operator": "dirgnn",
+      "promotion_eligible": true,
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "line_digraph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "no_edges"
+      }
+    },
+    {
+      "name": "feature_attention_raw_line_dirgnn_no_edges_qkv_separate",
+      "grid": "dirgnn",
+      "operator": "dirgnn",
+      "promotion_eligible": true,
+      "training_qkv_targets": "separate",
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "line_digraph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "no_edges"
+      }
+    },
+    {
+      "name": "feature_attention_raw_line_dirgnn_gcn",
+      "grid": "dirgnn",
+      "operator": "dirgnn_gcn",
+      "promotion_eligible": true,
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "line_digraph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "observed_connectivity"
+      }
+    },
+    {
+      "name": "feature_attention_raw_line_dirgnn_no_edges_gcn",
+      "grid": "dirgnn",
+      "operator": "dirgnn_gcn",
+      "promotion_eligible": true,
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "line_digraph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "no_edges"
+      }
+    },
+    {
+      "name": "feature_attention_raw_line_dirgnn_sage",
+      "grid": "dirgnn",
+      "operator": "dirgnn_sage",
+      "promotion_eligible": true,
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "line_digraph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "observed_connectivity"
+      }
+    },
+    {
+      "name": "feature_attention_raw_line_dirgnn_no_edges_sage",
+      "grid": "dirgnn",
+      "operator": "dirgnn_sage",
+      "promotion_eligible": true,
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "line_digraph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "no_edges"
+      }
+    },
+    {
+      "name": "feature_attention_raw_line_dirgnn_gat",
+      "grid": "dirgnn",
+      "operator": "dirgnn_gat",
+      "promotion_eligible": true,
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "line_digraph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "observed_connectivity"
+      }
+    },
+    {
+      "name": "feature_attention_raw_line_dirgnn_no_edges_gat",
+      "grid": "dirgnn",
+      "operator": "dirgnn_gat",
+      "promotion_eligible": true,
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "line_digraph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "no_edges"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dagformer_quadratic",
+      "grid": "dagformer",
+      "operator": "quadratic",
+      "promotion_eligible": true,
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dagformer",
+        "graph_connectivity": "observed_connectivity"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dagformer_quadratic_qkv_separate",
+      "grid": "dagformer",
+      "operator": "quadratic",
+      "promotion_eligible": true,
+      "training_qkv_targets": "separate",
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dagformer",
+        "graph_connectivity": "observed_connectivity"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dagformer_no_edges_quadratic",
+      "grid": "dagformer",
+      "operator": "quadratic",
+      "promotion_eligible": true,
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dagformer",
+        "graph_connectivity": "no_edges"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dagformer_fully_connected_quadratic",
+      "grid": "dagformer",
+      "operator": "quadratic",
+      "promotion_eligible": true,
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dagformer",
+        "graph_connectivity": "fully_connected"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dagformer_no_edges_quadratic_qkv_separate",
+      "grid": "dagformer",
+      "operator": "quadratic",
+      "promotion_eligible": true,
+      "training_qkv_targets": "separate",
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dagformer",
+        "graph_connectivity": "no_edges"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dagformer_fully_connected_quadratic_qkv_separate",
+      "grid": "dagformer",
+      "operator": "quadratic",
+      "promotion_eligible": true,
+      "training_qkv_targets": "separate",
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dagformer",
+        "graph_connectivity": "fully_connected"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dirgnn",
+      "grid": "dirgnn",
+      "operator": "dirgnn",
+      "promotion_eligible": true,
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "observed_connectivity"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dirgnn_qkv_separate",
+      "grid": "dirgnn",
+      "operator": "dirgnn",
+      "promotion_eligible": true,
+      "training_qkv_targets": "separate",
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "observed_connectivity"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dirgnn_no_edges",
+      "grid": "dirgnn",
+      "operator": "dirgnn",
+      "promotion_eligible": true,
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "no_edges"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dirgnn_fully_connected",
+      "grid": "dirgnn",
+      "operator": "dirgnn",
+      "promotion_eligible": true,
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "fully_connected"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dirgnn_no_edges_qkv_separate",
+      "grid": "dirgnn",
+      "operator": "dirgnn",
+      "promotion_eligible": true,
+      "training_qkv_targets": "separate",
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "no_edges"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dirgnn_fully_connected_qkv_separate",
+      "grid": "dirgnn",
+      "operator": "dirgnn",
+      "promotion_eligible": true,
+      "training_qkv_targets": "separate",
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "fully_connected"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dirgnn_gcn",
+      "grid": "dirgnn",
+      "operator": "dirgnn_gcn",
+      "promotion_eligible": true,
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "observed_connectivity"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dirgnn_gcn_qkv_separate",
+      "grid": "dirgnn",
+      "operator": "dirgnn_gcn",
+      "promotion_eligible": true,
+      "training_qkv_targets": "separate",
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "observed_connectivity"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dirgnn_no_edges_gcn",
+      "grid": "dirgnn",
+      "operator": "dirgnn_gcn",
+      "promotion_eligible": true,
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "no_edges"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dirgnn_fully_connected_gcn",
+      "grid": "dirgnn",
+      "operator": "dirgnn_gcn",
+      "promotion_eligible": true,
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "fully_connected"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dirgnn_no_edges_gcn_qkv_separate",
+      "grid": "dirgnn",
+      "operator": "dirgnn_gcn",
+      "promotion_eligible": true,
+      "training_qkv_targets": "separate",
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "no_edges"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dirgnn_fully_connected_gcn_qkv_separate",
+      "grid": "dirgnn",
+      "operator": "dirgnn_gcn",
+      "promotion_eligible": true,
+      "training_qkv_targets": "separate",
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "fully_connected"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dirgnn_sage",
+      "grid": "dirgnn",
+      "operator": "dirgnn_sage",
+      "promotion_eligible": true,
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "observed_connectivity"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dirgnn_sage_qkv_separate",
+      "grid": "dirgnn",
+      "operator": "dirgnn_sage",
+      "promotion_eligible": true,
+      "training_qkv_targets": "separate",
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "observed_connectivity"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dirgnn_no_edges_sage",
+      "grid": "dirgnn",
+      "operator": "dirgnn_sage",
+      "promotion_eligible": true,
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "no_edges"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dirgnn_fully_connected_sage",
+      "grid": "dirgnn",
+      "operator": "dirgnn_sage",
+      "promotion_eligible": true,
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "fully_connected"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dirgnn_no_edges_sage_qkv_separate",
+      "grid": "dirgnn",
+      "operator": "dirgnn_sage",
+      "promotion_eligible": true,
+      "training_qkv_targets": "separate",
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "no_edges"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dirgnn_fully_connected_sage_qkv_separate",
+      "grid": "dirgnn",
+      "operator": "dirgnn_sage",
+      "promotion_eligible": true,
+      "training_qkv_targets": "separate",
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "fully_connected"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dirgnn_gat",
+      "grid": "dirgnn",
+      "operator": "dirgnn_gat",
+      "promotion_eligible": true,
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "observed_connectivity"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dirgnn_gat_qkv_separate",
+      "grid": "dirgnn",
+      "operator": "dirgnn_gat",
+      "promotion_eligible": true,
+      "training_qkv_targets": "separate",
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "observed_connectivity"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dirgnn_no_edges_gat",
+      "grid": "dirgnn",
+      "operator": "dirgnn_gat",
+      "promotion_eligible": true,
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "no_edges"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dirgnn_fully_connected_gat",
+      "grid": "dirgnn",
+      "operator": "dirgnn_gat",
+      "promotion_eligible": true,
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "fully_connected"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dirgnn_no_edges_gat_qkv_separate",
+      "grid": "dirgnn",
+      "operator": "dirgnn_gat",
+      "promotion_eligible": true,
+      "training_qkv_targets": "separate",
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "no_edges"
+      }
+    },
+    {
+      "name": "feature_attention_raw_component_dirgnn_fully_connected_gat_qkv_separate",
+      "grid": "dirgnn",
+      "operator": "dirgnn_gat",
+      "promotion_eligible": true,
+      "training_qkv_targets": "separate",
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "component_graph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "fully_connected"
+      }
+    },
+    {
+      "name": "feature_attention_raw_line_dirgnn_gcn_qkv_separate",
+      "grid": "dirgnn",
+      "operator": "dirgnn_gcn",
+      "promotion_eligible": true,
+      "training_qkv_targets": "separate",
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "line_digraph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "observed_connectivity"
+      }
+    },
+    {
+      "name": "feature_attention_raw_line_dirgnn_no_edges_gcn_qkv_separate",
+      "grid": "dirgnn",
+      "operator": "dirgnn_gcn",
+      "promotion_eligible": true,
+      "training_qkv_targets": "separate",
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "line_digraph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "no_edges"
+      }
+    },
+    {
+      "name": "feature_attention_raw_line_dirgnn_sage_qkv_separate",
+      "grid": "dirgnn",
+      "operator": "dirgnn_sage",
+      "promotion_eligible": true,
+      "training_qkv_targets": "separate",
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "line_digraph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "observed_connectivity"
+      }
+    },
+    {
+      "name": "feature_attention_raw_line_dirgnn_no_edges_sage_qkv_separate",
+      "grid": "dirgnn",
+      "operator": "dirgnn_sage",
+      "promotion_eligible": true,
+      "training_qkv_targets": "separate",
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "line_digraph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "no_edges"
+      }
+    },
+    {
+      "name": "feature_attention_raw_line_dirgnn_gat_qkv_separate",
+      "grid": "dirgnn",
+      "operator": "dirgnn_gat",
+      "promotion_eligible": true,
+      "training_qkv_targets": "separate",
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "line_digraph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "observed_connectivity"
+      }
+    },
+    {
+      "name": "feature_attention_raw_line_dirgnn_no_edges_gat_qkv_separate",
+      "grid": "dirgnn",
+      "operator": "dirgnn_gat",
+      "promotion_eligible": true,
+      "training_qkv_targets": "separate",
+      "modular_selection": {
+        "feature_creation": "raw_features",
+        "feature_alignment": "feature_attention",
+        "graph_representation": "line_digraph",
+        "graph_learning": "dirgnn",
+        "graph_connectivity": "no_edges"
+      }
+    }
+  ]
+}

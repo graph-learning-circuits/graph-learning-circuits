@@ -1,4 +1,4 @@
-"""Building a raw graph artifact from an auto-circuit model graph."""
+"""Build raw graph payloads from auto-circuit models."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ def build_autocircuit_raw_graph_payload(
     patch_model: object,
     graph_data: object,
 ) -> dict[str, object]:
-    """Build a graph artifact with exact per-edge operator factors."""
+    """Return a graph payload with the writer and reader matrices of each edge."""
     from mi.graphs.from_auto_circuit import format_auto_graph_node_name
     from mi.graphs.operator_features import (
         resolve_auto_read_matrix,
@@ -76,6 +76,3 @@ def build_autocircuit_raw_graph_payload(
         "num_nodes": int(graph_data.num_nodes),
         "num_edges": int(graph_data.num_edges),
     }
-
-
-__all__ = ["build_autocircuit_raw_graph_payload"]

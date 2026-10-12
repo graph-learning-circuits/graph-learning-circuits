@@ -1,252 +1,31 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from torch import nn
 
-from mi.data.feature_bank import FeatureBankPool
-from mi.data.line_graph_feature_bank import DensePromptPool
-from mi.graphs.line_graph import DirectedLineGraph
-from mi.graphs.structural_heterograph import StructuralHeterograph
+from mi.graphs.connectivity_controls import GRAPH_CONNECTIVITY_OBSERVED
+from mi.graphs.raw_graph_artifact import RawGraphArtifact, RawGraphEdgeRecord
 from mi.importance.learned.backends.dagformer_adapter import (
     DAGformerConfig,
     DAGformerLineGraphClassifier,
-    StructuralHeterographDAGformerClassifier,
 )
 from mi.importance.learned.backends.directed_graph_adapter import (
     DirGNNConfig,
     DirGNNLineGraphClassifier,
-    StructuralHeterographDirGNNClassifier,
-)
-from mi.importance.learned.backends.neuron_graph_adapter import (
-    NeuronDirectedGraphClassifier,
-    NeuronDirectedGraphConfig,
 )
 from mi.importance.learned.component_edge_pipeline import (
     ComponentEdgePromptClassifier,
-    ENDPOINT_COMBINE_LEGACY_INTERACTIONS,
-    ENDPOINT_COMBINE_ORDERED_MLP,
-    ENDPOINT_POOL_FIXED_MEAN,
-    ENDPOINT_POOL_ROLE_CONDITIONED_DEEPSETS,
-    FixedMeanEndpointPool,
     IdentityComponentEdgeReadout,
-    IndexedComponentEdgeReadout,
-    LegacyInteractionEndpointMLP,
-    NeuronEndpointReadout,
-    RoleConditionedEndpointDeepSets,
-    SOURCE_ENDPOINT_ROLE,
 )
 
 
-def _endpoint_metadata() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    return (
-        torch.tensor([0, 2, 4], dtype=torch.long),
-        torch.tensor([0, 1, 2, 3], dtype=torch.long),
-        torch.tensor([0, 2, 4], dtype=torch.long),
-        torch.tensor([2, 3, 0, 1], dtype=torch.long),
-    )
-
-
-def test_canonical_endpoint_readout_is_permutation_invariant_within_endpoints() -> None:
-    torch.manual_seed(0)
-    readout = NeuronEndpointReadout(hidden_channels=5, dropout=0.0).eval()
-    hidden = torch.randn(2, 4, 5)
-    source_ptr, source_indices, destination_ptr, destination_indices = _endpoint_metadata()
-
-    expected = readout(
-        hidden,
-        source_ptr=source_ptr,
-        source_indices=source_indices,
-        destination_ptr=destination_ptr,
-        destination_indices=destination_indices,
-    )
-    actual = readout(
-        hidden,
-        source_ptr=source_ptr,
-        source_indices=torch.tensor([1, 0, 3, 2], dtype=torch.long),
-        destination_ptr=destination_ptr,
-        destination_indices=torch.tensor([3, 2, 1, 0], dtype=torch.long),
-    )
-
-    torch.testing.assert_close(actual, expected)
-
-
-def test_canonical_endpoint_readout_is_sensitive_to_source_destination_order() -> None:
-    torch.manual_seed(1)
-    readout = NeuronEndpointReadout(hidden_channels=5, dropout=0.0).eval()
-    assert readout.endpoint_pooling == ENDPOINT_POOL_ROLE_CONDITIONED_DEEPSETS
-    assert readout.endpoint_combiner == ENDPOINT_COMBINE_ORDERED_MLP
-    hidden = torch.randn(4, 5)
-    source_ptr, source_indices, destination_ptr, destination_indices = _endpoint_metadata()
-
-    forward = readout(
-        hidden,
-        source_ptr=source_ptr,
-        source_indices=source_indices,
-        destination_ptr=destination_ptr,
-        destination_indices=destination_indices,
-    )
-    reversed_roles = readout(
-        hidden,
-        source_ptr=destination_ptr,
-        source_indices=destination_indices,
-        destination_ptr=source_ptr,
-        destination_indices=source_indices,
-    )
-
-    assert not torch.allclose(forward, reversed_roles)
-
-
-def test_role_conditioned_endpoint_pool_retains_cardinality_signal() -> None:
-    pooler = RoleConditionedEndpointDeepSets(hidden_channels=3).eval()
-    with torch.no_grad():
-        pooler.role_embedding.weight.zero_()
-        for parameter in pooler.phi.parameters():
-            parameter.zero_()
-        for parameter in pooler.rho.parameters():
-            parameter.zero_()
-        pooler.rho[0].weight[0, -1] = 1.0
-        pooler.rho[2].weight[0, 0] = 1.0
-    hidden = torch.ones(2, 3)
-
-    singleton = pooler(
-        hidden,
-        ptr=torch.tensor([0, 1], dtype=torch.long),
-        indices=torch.tensor([0], dtype=torch.long),
-        role=SOURCE_ENDPOINT_ROLE,
-    )
-    duplicate = pooler(
-        hidden,
-        ptr=torch.tensor([0, 2], dtype=torch.long),
-        indices=torch.tensor([0, 1], dtype=torch.long),
-        role=SOURCE_ENDPOINT_ROLE,
-    )
-
-    assert not torch.allclose(singleton, duplicate)
-
-
-def test_endpoint_readout_preserves_leading_shapes_dtype_and_gradients() -> None:
-    torch.manual_seed(2)
-    readout = NeuronEndpointReadout(
-        hidden_channels=4,
-        dropout=0.0,
-    ).double()
-    hidden = torch.randn(3, 4, 4, dtype=torch.float64, requires_grad=True)
-    source_ptr, source_indices, destination_ptr, destination_indices = _endpoint_metadata()
-
-    output = readout(
-        hidden,
-        source_ptr=source_ptr,
-        source_indices=source_indices,
-        destination_ptr=destination_ptr,
-        destination_indices=destination_indices,
-    )
-    output.square().sum().backward()
-
-    assert tuple(output.shape) == (3, 2, 4)
-    assert output.dtype == torch.float64
-    assert hidden.grad is not None and bool((hidden.grad != 0).any())
-    assert all(parameter.grad is not None for parameter in readout.parameters())
-
-
-def test_vectorized_endpoint_readout_matches_context_by_context_materialization() -> None:
-    torch.manual_seed(3)
-    readout = NeuronEndpointReadout(hidden_channels=4, dropout=0.0).eval()
-    hidden = torch.randn(3, 4, 4)
-    source_ptr, source_indices, destination_ptr, destination_indices = _endpoint_metadata()
-
-    vectorized = readout(
-        hidden,
-        source_ptr=source_ptr,
-        source_indices=source_indices,
-        destination_ptr=destination_ptr,
-        destination_indices=destination_indices,
-    )
-    materialized = torch.stack(
-        [
-            readout(
-                context_hidden,
-                source_ptr=source_ptr,
-                source_indices=source_indices,
-                destination_ptr=destination_ptr,
-                destination_indices=destination_indices,
-            )
-            for context_hidden in hidden
-        ]
-    )
-
-    torch.testing.assert_close(vectorized, materialized)
-
-
-@pytest.mark.parametrize(
-    ("kwargs", "error", "match"),
-    [
-        (
-            {"source_ptr": torch.tensor([0, 0]), "source_indices": torch.empty(0, dtype=torch.long)},
-            ValueError,
-            "source endpoint sets must be nonempty",
-        ),
-        (
-            {"source_ptr": torch.tensor([0, 1]), "source_indices": torch.tensor([4])},
-            IndexError,
-            "source endpoint indices",
-        ),
-        (
-            {"source_ptr": torch.tensor([1, 2]), "source_indices": torch.tensor([0, 1])},
-            ValueError,
-            "source endpoint ptr must start at zero",
-        ),
-    ],
-)
-def test_endpoint_readout_rejects_invalid_ragged_metadata(
-    kwargs: dict[str, torch.Tensor],
-    error: type[Exception],
-    match: str,
-) -> None:
-    readout = NeuronEndpointReadout(hidden_channels=3, dropout=0.0)
-    source_ptr, source_indices, destination_ptr, destination_indices = (
-        torch.tensor([0, 2]),
-        torch.tensor([0, 1]),
-        torch.tensor([0, 2]),
-        torch.tensor([1, 2]),
-    )
-    arguments = {
-        "source_ptr": source_ptr,
-        "source_indices": source_indices,
-        "destination_ptr": destination_ptr,
-        "destination_indices": destination_indices,
-    }
-    arguments.update(kwargs)
-
-    with pytest.raises(error, match=match):
-        readout(torch.randn(3, 3), **arguments)
-
-
-def test_fixed_mean_and_interaction_combiner_are_explicit_noncanonical_settings() -> None:
-    readout = NeuronEndpointReadout(
-        hidden_channels=4,
-        dropout=0.0,
-        endpoint_pooling=ENDPOINT_POOL_FIXED_MEAN,
-        endpoint_combiner=ENDPOINT_COMBINE_LEGACY_INTERACTIONS,
-    )
-
-    assert isinstance(readout.pooler, FixedMeanEndpointPool)
-    assert isinstance(readout.combiner, LegacyInteractionEndpointMLP)
-    assert NeuronDirectedGraphConfig().endpoint_pooling == (
-        ENDPOINT_POOL_ROLE_CONDITIONED_DEEPSETS
-    )
-    assert NeuronDirectedGraphConfig().endpoint_combiner == ENDPOINT_COMBINE_ORDERED_MLP
-
-
-def test_thin_identity_and_indexed_component_edge_readouts() -> None:
+def test_identity_component_edge_readout_preserves_storage() -> None:
     hidden = torch.arange(2 * 5 * 3, dtype=torch.float32).reshape(2, 5, 3)
 
     assert IdentityComponentEdgeReadout(3)(hidden).data_ptr() == hidden.data_ptr()
-    selected = IndexedComponentEdgeReadout(3)(
-        hidden,
-        component_edge_indices=torch.tensor([4, 1], dtype=torch.long),
-    )
-    torch.testing.assert_close(selected, hidden[:, [4, 1]])
 
 
 def test_shared_pipeline_supports_zero_component_edges() -> None:
@@ -259,21 +38,73 @@ def test_shared_pipeline_supports_zero_component_edges() -> None:
     assert tuple(logits.shape) == (0, 1)
 
 
-def _singleton_prompt_pool(component_edge_states: torch.Tensor) -> DensePromptPool:
+def test_component_pipeline_appends_canonical_six_role_edge_skip_late() -> None:
+    pipeline = ComponentEdgePromptClassifier(
+        hidden_channels=3,
+        edge_skip_channels=6,
+        out_channels=1,
+    )
+    endpoint_states = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    six_role_skip = torch.tensor(
+        [
+            [10.0, 11.0, 12.0, 13.0, 14.0, 15.0],
+            [20.0, 21.0, 22.0, 23.0, 24.0, 25.0],
+        ]
+    )
+
+    combined = pipeline.combine_edge_skip(endpoint_states, six_role_skip)
+
+    torch.testing.assert_close(
+        combined,
+        torch.cat((endpoint_states, six_role_skip), dim=-1),
+    )
+    assert pipeline.state_channels == 3
+    assert pipeline.edge_skip_channels == 6
+    assert pipeline.hidden_channels == 9
+
+
+def _singleton_prompt_pool(component_edge_states: torch.Tensor) -> SimpleNamespace:
     num_component_edges = int(component_edge_states.shape[0])
-    return DensePromptPool(
-        pool=FeatureBankPool.TRAIN_SUPPORT,
-        line_graph=DirectedLineGraph(
-            edge_index=torch.empty((2, 0), dtype=torch.long),
-            pivot_node_index=torch.zeros(num_component_edges, dtype=torch.long),
-            num_nodes=num_component_edges,
+    edge_index = torch.tensor(
+        [
+            [2 * edge for edge in range(num_component_edges)],
+            [2 * edge + 1 for edge in range(num_component_edges)],
+        ],
+        dtype=torch.long,
+    )
+    records = tuple(
+        RawGraphEdgeRecord(
+            edge_idx=edge,
+            src_idx=2 * edge,
+            dst_idx=2 * edge + 1,
+            src_name=f"src{edge}",
+            dst_name=f"dst{edge}",
+            src_module_name=f"src{edge}",
+            dst_module_name=f"dst{edge}",
+            src_head_idx=None,
+            dst_head_idx=None,
+            write_matrix=torch.ones(1, 1),
+            read_matrix=torch.ones(1, 1),
+        )
+        for edge in range(num_component_edges)
+    )
+    raw_graph = RawGraphArtifact(
+        edge_index=edge_index,
+        ground_truth_mask=torch.zeros(num_component_edges),
+        node_names=tuple(
+            name
+            for edge in range(num_component_edges)
+            for name in (f"src{edge}", f"dst{edge}")
         ),
-        dense_features=component_edge_states.unsqueeze(0).unsqueeze(0),
-        node_labels=torch.zeros(num_component_edges),
-        original_edge_index=torch.empty((2, 0), dtype=torch.long),
+        edge_records=records,
+        num_nodes=2 * num_component_edges,
+        num_edges=num_component_edges,
+    )
+    return SimpleNamespace(
+        raw_graph=raw_graph,
+        graph_connectivity=GRAPH_CONNECTIVITY_OBSERVED,
+        context_features=component_edge_states.unsqueeze(0).unsqueeze(0),
         position_mask=torch.ones((1, 1), dtype=torch.bool),
-        clean_inputs=torch.empty((1, 0), dtype=torch.long),
-        corrupt_inputs=torch.empty((1, 0), dtype=torch.long),
     )
 
 
@@ -322,8 +153,6 @@ def _register_pipeline_event_hooks(
                 num_heads=1,
                 dropout=0.0,
                 use_bn=False,
-                use_gumbel=False,
-                use_edge_loss=False,
             ),
         ),
         (
@@ -339,6 +168,7 @@ def _register_pipeline_event_hooks(
     ids=("dagformer", "dirgnn"),
 )
 def test_public_line_forward_matches_singleton_prompt_path(
+    run_line_context_pool,
     model_type: type[nn.Module],
     config: DAGformerConfig | DirGNNConfig,
 ) -> None:
@@ -369,9 +199,8 @@ def test_public_line_forward_matches_singleton_prompt_path(
         edge_index: torch.Tensor,
         *,
         graph_connectivity: str | None = None,
-        topological_order: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        del edge_index, graph_connectivity, topological_order
+        del edge_index, graph_connectivity
         events.append("graph_learning")
         return context_features, []
 
@@ -389,11 +218,11 @@ def test_public_line_forward_matches_singleton_prompt_path(
 
     direct_logits, direct_auxiliary = model(
         component_edge_states,
-        prompt_pool.line_graph.edge_index,
+        torch.empty((2, 0), dtype=torch.long),
     )
     assert tuple(events) == _EXPECTED_PIPELINE_EVENTS
     events.clear()
-    prompt_logits, prompt_auxiliary = model.forward_prompt_pool(prompt_pool)
+    prompt_logits, prompt_auxiliary = run_line_context_pool(model, prompt_pool)
     assert tuple(events) == _EXPECTED_PIPELINE_EVENTS
     for handle in handles:
         handle.remove()
@@ -412,8 +241,6 @@ class _PipelineBackbone(nn.Module):
             num_heads=1,
             dropout=0.0,
             use_bn=False,
-            use_gumbel=False,
-            use_edge_loss=False,
         )
         self.model = nn.Linear(1, 1)
         self.component_edge_pipeline = ComponentEdgePromptClassifier(
@@ -428,90 +255,9 @@ class _PipelineBackbone(nn.Module):
         return self.component_edge_pipeline.prompt_pool_reducer()
 
 
-@pytest.mark.parametrize(
-    "model_type",
-    (
-        StructuralHeterographDAGformerClassifier,
-        StructuralHeterographDirGNNClassifier,
-    ),
-    ids=("dagformer", "dirgnn"),
-)
-def test_structural_graph_learners_apply_one_ordered_shared_pipeline(
-    model_type: type[nn.Module],
-) -> None:
-    model = model_type.__new__(model_type)
-    nn.Module.__init__(model)
-    if model_type is StructuralHeterographDAGformerClassifier:
-        model.backbone = _PipelineBackbone(hidden_channels=3)
-        pipeline = model.backbone.component_edge_pipeline
-    else:
-        model.config = DirGNNConfig(
-            hidden_channels=3,
-            out_channels=1,
-            num_layers=1,
-            dropout=0.0,
-        )
-        model.component_edge_pipeline = ComponentEdgePromptClassifier(
-            hidden_channels=3,
-            out_channels=1,
-        )
-        model._initialize_evaluation_context_edge_budget()
-        pipeline = model.component_edge_pipeline
-    model.component_edge_readout = IndexedComponentEdgeReadout(3)
-    structural_graph = StructuralHeterograph(
-        edge_index=torch.empty((2, 0), dtype=torch.long),
-        relation_type=torch.empty(0, dtype=torch.long),
-        message_passing_edge_index=torch.empty((2, 0), dtype=torch.long),
-        message_passing_relation_type=torch.empty(0, dtype=torch.long),
-        node_type_ids=torch.zeros(4, dtype=torch.long),
-        num_nodes=4,
-        num_original_nodes=2,
-        num_edge_nodes=2,
-        original_node_indices=torch.tensor([0, 1], dtype=torch.long),
-        edge_node_indices=torch.tensor([2, 3], dtype=torch.long),
-    )
-    events: list[str] = []
-
-    def _encode_structural_graph_context_batch(
-        graph: StructuralHeterograph,
-        node_features: torch.Tensor,
-        edge_features: torch.Tensor,
-    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        events.append("graph_learning")
-        hidden = edge_features.new_zeros(
-            int(edge_features.shape[0]),
-            int(graph.num_nodes),
-            int(edge_features.shape[-1]),
-        )
-        hidden[:, graph.original_node_indices] = node_features
-        hidden[:, graph.edge_node_indices] = edge_features
-        return hidden, []
-
-    model._encode_structural_graph_context_batch = (
-        _encode_structural_graph_context_batch
-    )
-    handles = _register_pipeline_event_hooks(
-        pipeline=pipeline,
-        readout=model.component_edge_readout,
-        events=events,
-    )
-    model.eval()
-
-    logits, auxiliary_outputs = model.forward_structural_heterograph_prompt_features(
-        structural_graph=structural_graph,
-        node_features=torch.randn(1, 1, 2, 3),
-        edge_features=torch.randn(1, 1, 2, 3),
-        position_mask=torch.ones((1, 1), dtype=torch.bool),
-    )
-    for handle in handles:
-        handle.remove()
-
-    assert tuple(events) == _EXPECTED_PIPELINE_EVENTS
-    assert tuple(logits.shape) == (2, 1)
-    assert auxiliary_outputs == []
-
-
-def test_graph_learners_invoke_the_same_registered_downstream_module_interface() -> None:
+def test_graph_learners_invoke_the_same_registered_downstream_module_interface() -> (
+    None
+):
     dagformer = DAGformerLineGraphClassifier(
         input_dim=3,
         config=DAGformerConfig(
@@ -521,7 +267,6 @@ def test_graph_learners_invoke_the_same_registered_downstream_module_interface()
             num_heads=1,
             dropout=0.0,
             use_bn=False,
-            use_gumbel=False,
         ),
     )
     component_dirgnn = DirGNNLineGraphClassifier(
@@ -533,20 +278,16 @@ def test_graph_learners_invoke_the_same_registered_downstream_module_interface()
             dropout=0.0,
         ),
     )
-    neuron_dirgnn = NeuronDirectedGraphClassifier(
-        NeuronDirectedGraphConfig(
-            hidden_channels=4,
-            out_channels=1,
-            num_layers=1,
-            dropout=0.0,
-        )
-    )
-    models = (dagformer, component_dirgnn, neuron_dirgnn)
+    models = (dagformer, component_dirgnn)
     pipelines = tuple(model.component_edge_pipeline for model in models)
 
-    assert all(isinstance(pipeline, ComponentEdgePromptClassifier) for pipeline in pipelines)
+    assert all(
+        isinstance(pipeline, ComponentEdgePromptClassifier) for pipeline in pipelines
+    )
     assert len({id(pipeline) for pipeline in pipelines}) == len(pipelines)
-    assert len({pipeline.classifier.weight.data_ptr() for pipeline in pipelines}) == len(pipelines)
+    assert len(
+        {pipeline.classifier.weight.data_ptr() for pipeline in pipelines}
+    ) == len(pipelines)
     pooled_hidden = torch.randn(2, 4)
     for model, pipeline in zip(models, pipelines, strict=True):
         reducer = model.prompt_pool_reducer()

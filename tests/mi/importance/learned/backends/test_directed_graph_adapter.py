@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -9,23 +10,19 @@ from torch import nn
 from torch_geometric.nn import DirGNNConv, GATConv, GCNConv, GraphConv, SAGEConv
 from torch_geometric.nn.conv.gcn_conv import gcn_norm
 
-from mi.data.feature_bank import FeatureBankPool
-from mi.data.line_graph_feature_bank import DensePromptPool
-from mi.graphs.connectivity_controls import GRAPH_CONNECTIVITY_NO_EDGES
-from mi.graphs.line_graph import DirectedLineGraph
-from mi.graphs.structural_heterograph import (
-    RELATION_SOURCE_INCIDENCE,
-    RELATION_TARGET_INCIDENCE,
-    build_structural_heterograph,
+from mi.graphs.component_graph import build_component_graph
+from mi.graphs.connectivity_controls import (
+    GRAPH_CONNECTIVITY_FULLY_CONNECTED,
+    GRAPH_CONNECTIVITY_NO_EDGES,
+    GRAPH_CONNECTIVITY_OBSERVED,
 )
 from mi.graphs.raw_graph_artifact import RawGraphArtifact, RawGraphEdgeRecord
 from mi.importance.learned.backends.directed_graph_adapter import (
-    ComponentGraphDirGNNClassifier,
     DEFAULT_RESIDUAL_SCALE_INIT,
     DIRGNN_AGGREGATION,
-    DIRGNN_CONVOLUTION_GRAPHCONV,
     DIRGNN_CONVOLUTION_GAT,
     DIRGNN_CONVOLUTION_GCN,
+    DIRGNN_CONVOLUTION_GRAPHCONV,
     DIRGNN_CONVOLUTION_SAGE,
     DIRGNN_DIRECTION_ALPHA,
     DIRGNN_GAT_ADD_SELF_LOOPS,
@@ -45,14 +42,12 @@ from mi.importance.learned.backends.directed_graph_adapter import (
     DIRGNN_SAGE_NORMALIZE,
     DIRGNN_SAGE_PROJECT,
     DIRGNN_SAGE_ROOT_WEIGHT,
+    ComponentGraphDirGNNClassifier,
+    DirectedGraphConvCore,
     DirGNNConfig,
     DirGNNLineGraphClassifier,
-    DirectedGraphConvCore,
-    RelationAwareDirGNNConv,
-    StructuralHeterographDirGNNClassifier,
-    WeightedDirGNNConv,
-    _OneWayNormalizedGCNConv,
     _one_way_degree_normalization,
+    _OneWayNormalizedGCNConv,
 )
 
 
@@ -180,7 +175,9 @@ def test_line_dirgnn_uses_official_rootless_bias_free_graphconv() -> None:
         assert branch.aggr == DIRGNN_AGGREGATION == "add"
         assert (branch.lin_rel.bias is not None) is DIRGNN_NEIGHBOR_BIAS
         assert branch.lin_root is None
-        assert not any("lin_root" in name for name, _parameter in branch.named_parameters())
+        assert not any(
+            "lin_root" in name for name, _parameter in branch.named_parameters()
+        )
 
     operator.reset_parameters()
     assert operator.conv_in.lin_root is None
@@ -207,8 +204,8 @@ def test_line_dirgnn_gcn_uses_normalized_rootless_directed_branches() -> None:
     assert operator.root_weight
     for branch in (operator.conv_in, operator.conv_out):
         assert isinstance(branch, GCNConv)
-        # The branch normalizes; it supplies the coefficient itself instead of
-        # PyG's ``gcn_norm``, which is why the inherited flag is off.
+        # The branch computes its own coefficients, so the ``normalize`` flag
+        # of ``GCNConv`` is off.
         assert isinstance(branch, _OneWayNormalizedGCNConv)
         assert not branch.normalize
         assert branch.add_self_loops is DIRGNN_GCN_ADD_SELF_LOOPS is False
@@ -218,8 +215,7 @@ def test_line_dirgnn_gcn_uses_normalized_rootless_directed_branches() -> None:
         assert branch.bias is None
     expected = (
         (1.0 - DIRGNN_DIRECTION_ALPHA) * operator.conv_in(hidden, edge_index)
-        + DIRGNN_DIRECTION_ALPHA
-        * operator.conv_out(hidden, edge_index.flip([0]))
+        + DIRGNN_DIRECTION_ALPHA * operator.conv_out(hidden, edge_index.flip([0]))
         + operator.lin(hidden)
     )
     torch.testing.assert_close(operator(hidden, edge_index), expected)
@@ -268,25 +264,13 @@ def test_line_dirgnn_sage_and_gat_use_fixed_rootless_branches(
             assert branch.heads == DIRGNN_GAT_HEADS == 4
             assert branch.concat is DIRGNN_GAT_CONCAT is True
             assert branch.out_channels == hidden_channels // DIRGNN_GAT_HEADS
-            assert (
-                branch.add_self_loops
-                is DIRGNN_GAT_ADD_SELF_LOOPS
-                is False
-            )
-            assert (
-                branch.dropout
-                == DIRGNN_GAT_ATTENTION_DROPOUT
-                == 0.0
-            )
+            assert branch.add_self_loops is DIRGNN_GAT_ADD_SELF_LOOPS is False
+            assert branch.dropout == DIRGNN_GAT_ATTENTION_DROPOUT == 0.0
             assert branch.edge_dim is DIRGNN_GAT_EDGE_DIM is None
             assert branch.bias is None
             assert branch.res is None
             assert DIRGNN_GAT_RESIDUAL is False
-            assert (
-                branch.negative_slope
-                == DIRGNN_GAT_NEGATIVE_SLOPE
-                == 0.2
-            )
+            assert branch.negative_slope == DIRGNN_GAT_NEGATIVE_SLOPE == 0.2
             assert branch.lin_edge is None
 
 
@@ -396,7 +380,9 @@ def test_component_graph_dirgnn_late_ordered_readout_forward_backward(
     )
 
 
-def test_component_graph_dirgnn_readout_receives_ordered_source_destination_states() -> None:
+def test_component_graph_dirgnn_readout_receives_ordered_source_destination_states() -> (
+    None
+):
     model = ComponentGraphDirGNNClassifier(
         input_dim=3,
         config=DirGNNConfig(
@@ -412,7 +398,7 @@ def test_component_graph_dirgnn_readout_receives_ordered_source_destination_stat
         lambda _module, inputs: captured.append(inputs[0].detach().clone())
     )
 
-    model._read_component_edges(hidden, component_edge_index)
+    model.read_component_edges(hidden, component_edge_index)
     handle.remove()
 
     assert len(captured) == 1
@@ -422,7 +408,39 @@ def test_component_graph_dirgnn_readout_receives_ordered_source_destination_stat
     )
 
 
-def test_component_graph_dirgnn_no_edges_retains_endpoint_only_predictions() -> None:
+def test_component_graph_dirgnn_accepts_the_fully_connected_control() -> None:
+    model = ComponentGraphDirGNNClassifier(input_dim=4)
+    node_features = torch.zeros((1, 3, 4))
+    message_edge_index = torch.tensor(
+        [[0, 0, 1, 1, 2, 2], [1, 2, 0, 2, 0, 1]],
+        dtype=torch.long,
+    )
+    component_edge_index = torch.tensor([[0, 1], [1, 2]], dtype=torch.long)
+
+    logits, auxiliary_outputs = model.encode_component_prompt_pool_context_batch(
+        node_features,
+        message_edge_index=message_edge_index,
+        component_edge_index=component_edge_index,
+        graph_connectivity=GRAPH_CONNECTIVITY_FULLY_CONNECTED,
+    )
+
+    assert logits.shape == (1, 2, model.config.hidden_channels)
+    assert auxiliary_outputs == []
+
+
+@pytest.mark.parametrize(
+    "convolution",
+    (
+        DIRGNN_CONVOLUTION_GRAPHCONV,
+        DIRGNN_CONVOLUTION_GCN,
+        DIRGNN_CONVOLUTION_SAGE,
+        DIRGNN_CONVOLUTION_GAT,
+    ),
+)
+def test_component_graph_dirgnn_no_edges_retains_endpoint_only_predictions(
+    convolution: str,
+) -> None:
+    """Without graph edges, component features affect only their incident edge predictions."""
     torch.manual_seed(0)
     model = ComponentGraphDirGNNClassifier(
         input_dim=3,
@@ -430,6 +448,7 @@ def test_component_graph_dirgnn_no_edges_retains_endpoint_only_predictions() -> 
             hidden_channels=8,
             num_layers=2,
             dropout=0.0,
+            convolution=convolution,
         ),
     ).eval()
     node_features = torch.randn(3, 3)
@@ -511,17 +530,7 @@ def test_component_graph_dirgnn_is_equivariant_to_node_and_edge_relabeling() -> 
 
 
 def test_component_graph_gcn_transports_neighbors_on_raw_writer_reader_edges() -> None:
-    """Writer-to-reader edges are one-way between disjoint node sets.
-
-    PyG's ``gcn_norm`` reduces exactly this topology to all-zero coefficients, and a model
-    whose messages are all zero still trains, still reports a loss, and still produces
-    scores.
-    The assertions are that the neighbour branches move features and that the gradient
-    reaches the source features.
-    The zeros on the unaddressed rows are the contract rather than the same symptom: with
-    ``bias=False``, no self-loops, and no root transform inside ``GCNConv``, a node with no
-    in-edges on a branch has nothing to receive.
-    """
+    """Check that one-way GCN messages and gradients reach neighboring components."""
     torch.manual_seed(0)
     model = ComponentGraphDirGNNClassifier(
         input_dim=3,
@@ -540,15 +549,13 @@ def test_component_graph_gcn_transports_neighbors_on_raw_writer_reader_edges() -
     incoming = operator.conv_in(hidden, edge_index)
     outgoing = operator.conv_out(hidden, edge_index.flip([0]))
 
-    # Every reader receives from its writer, and every writer receives from its
-    # reader on the reversed branch. The unaddressed rows stay empty.
+    # Every reader receives a message from its writer, and every writer receives
+    # one from its reader through the reversed edges. The other rows stay zero.
     assert torch.count_nonzero(incoming[readers]) == incoming[readers].numel()
     assert torch.count_nonzero(outgoing[writers]) == outgoing[writers].numel()
     torch.testing.assert_close(incoming[writers], torch.zeros_like(incoming[writers]))
     torch.testing.assert_close(outgoing[readers], torch.zeros_like(outgoing[readers]))
-    neighbor_update = (
-        (1.0 - operator.alpha) * incoming + operator.alpha * outgoing
-    )
+    neighbor_update = (1.0 - operator.alpha) * incoming + operator.alpha * outgoing
     input_gradient = torch.autograd.grad(neighbor_update.square().sum(), hidden)[0]
     assert torch.count_nonzero(input_gradient) > 0
     assert torch.isfinite(input_gradient).all()
@@ -591,206 +598,7 @@ def test_line_dirgnn_directional_mixing_equation(direction_alpha: float) -> None
     torch.testing.assert_close(operator(hidden, edge_index), expected)
 
 
-def test_weighted_dirgnn_unit_weights_match_official_unweighted_path() -> None:
-    line_model = DirGNNLineGraphClassifier(
-        input_dim=3,
-        config=DirGNNConfig(hidden_channels=3, num_layers=1, dropout=0.0),
-    )
-    unweighted = line_model.layers[0].message_passing
-    weighted = WeightedDirGNNConv(3)
-    weighted.load_state_dict(unweighted.state_dict())
-    hidden = torch.randn(4, 3)
-    edge_index = torch.tensor([[0, 1, 2], [1, 2, 3]], dtype=torch.long)
-
-    torch.testing.assert_close(
-        weighted(hidden, edge_index, torch.ones(edge_index.shape[1])),
-        unweighted(hidden, edge_index),
-    )
-
-
-def test_structural_dirgnn_consumes_each_canonical_relation_once() -> None:
-    structural_graph = build_structural_heterograph(_chain_raw_graph())
-    model = StructuralHeterographDirGNNClassifier(
-        input_dim=3,
-        config=DirGNNConfig(hidden_channels=3, num_layers=1, dropout=0.0),
-    )
-    operator = model.layers[0].message_passing
-    assert isinstance(operator, RelationAwareDirGNNConv)
-    assert len(structural_graph.relation_edge_indices) == len(operator.relation_convs) == 3
-    assert (operator.root_linear.bias is not None) is DIRGNN_ROOT_BIAS
-    assert all(
-        relation_conv.alpha == DIRGNN_DIRECTION_ALPHA
-        and not relation_conv.root_weight
-        and relation_conv.lin is None
-        for relation_conv in operator.relation_convs
-    )
-
-    incoming_edges: list[torch.Tensor] = []
-    outgoing_edges: list[torch.Tensor] = []
-    handles = []
-    for relation_conv in operator.relation_convs:
-        handles.append(
-            relation_conv.conv_in.register_forward_pre_hook(
-                lambda _module, inputs: incoming_edges.append(inputs[1].detach().clone())
-            )
-        )
-        handles.append(
-            relation_conv.conv_out.register_forward_pre_hook(
-                lambda _module, inputs: outgoing_edges.append(inputs[1].detach().clone())
-            )
-        )
-    hidden = torch.randn(int(structural_graph.num_nodes), 3)
-    operator(hidden, structural_graph.relation_edge_indices)
-    for handle in handles:
-        handle.remove()
-
-    assert len(incoming_edges) == len(outgoing_edges) == 3
-    for relation_edges, incoming, outgoing in zip(
-        structural_graph.relation_edge_indices,
-        incoming_edges,
-        outgoing_edges,
-        strict=True,
-    ):
-        assert torch.equal(incoming, relation_edges)
-        assert torch.equal(outgoing, relation_edges.flip([0]))
-
-
-def test_structural_dirgnn_no_edges_is_exactly_the_one_shared_root() -> None:
-    structural_graph = build_structural_heterograph(
-        _raw_graph(),
-        graph_connectivity=GRAPH_CONNECTIVITY_NO_EDGES,
-    )
-    model = StructuralHeterographDirGNNClassifier(
-        input_dim=3,
-        config=DirGNNConfig(hidden_channels=5, num_layers=1, dropout=0.0),
-    )
-    operator = model.layers[0].message_passing
-    hidden = torch.randn(int(structural_graph.num_nodes), 5)
-
-    assert all(int(edges.shape[1]) == 0 for edges in structural_graph.relation_edge_indices)
-    torch.testing.assert_close(
-        operator(hidden, structural_graph.relation_edge_indices),
-        operator.root_linear(hidden),
-    )
-
-
-def test_structural_dirgnn_gcn_keeps_one_shared_root_across_relations() -> None:
-    structural_graph = build_structural_heterograph(_chain_raw_graph())
-    model = StructuralHeterographDirGNNClassifier(
-        input_dim=3,
-        config=DirGNNConfig(
-            hidden_channels=5,
-            num_layers=1,
-            dropout=0.0,
-            convolution=DIRGNN_CONVOLUTION_GCN,
-        ),
-    )
-    operator = model.layers[0].message_passing
-    hidden = torch.randn(int(structural_graph.num_nodes), 5)
-
-    assert isinstance(operator, RelationAwareDirGNNConv)
-    assert operator.convolution == DIRGNN_CONVOLUTION_GCN
-    assert all(
-        not relation_conv.root_weight
-        and relation_conv.lin is None
-        and isinstance(relation_conv.conv_in, GCNConv)
-        and isinstance(relation_conv.conv_out, GCNConv)
-        and relation_conv.conv_in.add_self_loops is False
-        and relation_conv.conv_out.add_self_loops is False
-        for relation_conv in operator.relation_convs
-    )
-    expected = operator.root_linear(hidden)
-    for relation_conv, relation_edges in zip(
-        operator.relation_convs,
-        structural_graph.relation_edge_indices,
-        strict=True,
-    ):
-        expected = expected + relation_conv(hidden, relation_edges)
-    torch.testing.assert_close(
-        operator(hidden, structural_graph.relation_edge_indices),
-        expected,
-    )
-    empty_relations = tuple(
-        torch.empty((2, 0), dtype=torch.long)
-        for _ in operator.relation_convs
-    )
-    torch.testing.assert_close(
-        operator(hidden, empty_relations),
-        operator.root_linear(hidden),
-    )
-
-
-@pytest.mark.parametrize(
-    "convolution",
-    (DIRGNN_CONVOLUTION_SAGE, DIRGNN_CONVOLUTION_GAT),
-)
-@pytest.mark.parametrize("with_edges", (False, True))
-def test_structural_dirgnn_sage_and_gat_forward_backward_and_shared_root(
-    convolution: str,
-    with_edges: bool,
-) -> None:
-    structural_graph = build_structural_heterograph(_chain_raw_graph())
-    model = StructuralHeterographDirGNNClassifier(
-        input_dim=3,
-        config=DirGNNConfig(
-            hidden_channels=8,
-            num_layers=1,
-            dropout=0.0,
-            convolution=convolution,
-        ),
-    )
-    operator = model.layers[0].message_passing
-    hidden = torch.randn(
-        int(structural_graph.num_nodes),
-        8,
-        requires_grad=True,
-    )
-    relation_edges = (
-        structural_graph.relation_edge_indices
-        if with_edges
-        else tuple(
-            torch.empty((2, 0), dtype=torch.long)
-            for _ in operator.relation_convs
-        )
-    )
-
-    output = operator(hidden, relation_edges)
-
-    assert output.shape == hidden.shape
-    assert torch.isfinite(output).all()
-    if not with_edges:
-        torch.testing.assert_close(output, operator.root_linear(hidden))
-    for relation_conv in operator.relation_convs:
-        assert not relation_conv.root_weight
-        assert relation_conv.lin is None
-        expected_branch_type = (
-            SAGEConv
-            if convolution == DIRGNN_CONVOLUTION_SAGE
-            else GATConv
-        )
-        assert isinstance(relation_conv.conv_in, expected_branch_type)
-        assert isinstance(relation_conv.conv_out, expected_branch_type)
-    output.square().sum().backward()
-    assert hidden.grad is not None
-    assert torch.isfinite(hidden.grad).all()
-    assert all(
-        parameter.grad is None or torch.isfinite(parameter.grad).all()
-        for parameter in operator.parameters()
-    )
-    if with_edges:
-        assert any(
-            parameter.grad is not None and torch.count_nonzero(parameter.grad) > 0
-            for relation_conv in operator.relation_convs
-            for parameter in relation_conv.parameters()
-        )
-
-
 def test_one_way_degree_normalization_matches_pyg_on_an_undirected_relation() -> None:
-    """The one-way rule generalizes PyG's rather than replacing it.
-
-    On an undirected relation in-degree and out-degree coincide, so the coefficient must
-    agree with ``gcn_norm`` without self-loops.
-    """
     undirected_edges = torch.tensor(
         [[0, 1, 1, 2, 2, 0], [1, 0, 2, 1, 0, 2]],
         dtype=torch.long,
@@ -838,12 +646,6 @@ def test_one_way_degree_normalization_is_positive_and_finite_on_one_way_edges() 
 
 
 def test_one_way_degree_normalization_keeps_signed_weights_out_of_the_degree() -> None:
-    """The degree counts incident edges; ``edge_weight`` multiplies the coefficient after.
-
-    Summing the weights into the degree instead would let the two opposite-signed edges
-    into the shared target cancel to a degree of zero, whose inverse square root is
-    ``inf``, and a negative sum has no real root at all.
-    """
     edges = torch.tensor([[0, 1], [2, 2]], dtype=torch.long)
     signed_weights = torch.tensor([1.5, -1.5], dtype=torch.float32)
 
@@ -864,274 +666,9 @@ def test_one_way_degree_normalization_keeps_signed_weights_out_of_the_degree() -
     assert torch.isfinite(normalization).all()
 
 
-def test_structural_dirgnn_gcn_incidence_relations_transport_nonzero_messages() -> None:
-    """Both incidence relations must move features in both direction branches.
-
-    They point one way between disjoint node sets, the topology PyG's ``gcn_norm``
-    normalizes to zero without raising anything.
-    """
-    torch.manual_seed(0)
-    structural_graph = build_structural_heterograph(_chain_raw_graph())
-    model = StructuralHeterographDirGNNClassifier(
-        input_dim=3,
-        config=DirGNNConfig(
-            hidden_channels=5,
-            num_layers=1,
-            dropout=0.0,
-            convolution=DIRGNN_CONVOLUTION_GCN,
-        ),
-    )
-    operator = model.layers[0].message_passing
-    hidden = torch.randn(int(structural_graph.num_nodes), 5)
-    incidence_relations = (
-        RELATION_SOURCE_INCIDENCE,
-        RELATION_TARGET_INCIDENCE,
-    )
-
-    for relation_id in incidence_relations:
-        relation_edges = structural_graph.relation_edge_indices[relation_id]
-        relation_conv = operator.relation_convs[relation_id]
-        sources, targets = relation_edges[0], relation_edges[1]
-
-        assert int(relation_edges.shape[1]) > 0
-        # Strictly one-way between disjoint sets: no node is both endpoint.
-        assert not set(sources.tolist()) & set(targets.tolist())
-
-        incoming = relation_conv.conv_in(hidden, relation_edges)
-        outgoing = relation_conv.conv_out(hidden, relation_edges.flip([0]))
-
-        assert torch.count_nonzero(incoming[targets]) == incoming[targets].numel()
-        assert torch.count_nonzero(outgoing[sources]) == outgoing[sources].numel()
-        assert torch.isfinite(incoming).all()
-        assert torch.isfinite(outgoing).all()
-
-
-def test_structural_dirgnn_gcn_output_depends_on_the_incidence_relations() -> None:
-    """Under PyG's normalization the emptied and populated relations give an identical
-    output, because the relations contribute exactly nothing either way.
-    """
-    torch.manual_seed(0)
-    structural_graph = build_structural_heterograph(_chain_raw_graph())
-    model = StructuralHeterographDirGNNClassifier(
-        input_dim=3,
-        config=DirGNNConfig(
-            hidden_channels=5,
-            num_layers=1,
-            dropout=0.0,
-            convolution=DIRGNN_CONVOLUTION_GCN,
-        ),
-    )
-    operator = model.layers[0].message_passing
-    hidden = torch.randn(int(structural_graph.num_nodes), 5)
-    empty_edges = torch.empty((2, 0), dtype=torch.long)
-    without_incidence = tuple(
-        empty_edges
-        if relation_id in (RELATION_SOURCE_INCIDENCE, RELATION_TARGET_INCIDENCE)
-        else relation_edges
-        for relation_id, relation_edges in enumerate(
-            structural_graph.relation_edge_indices
-        )
-    )
-
-    with_incidence_output = operator(hidden, structural_graph.relation_edge_indices)
-    without_incidence_output = operator(hidden, without_incidence)
-
-    assert not torch.allclose(with_incidence_output, without_incidence_output)
-    for relation_id in (RELATION_SOURCE_INCIDENCE, RELATION_TARGET_INCIDENCE):
-        relation_edges = structural_graph.relation_edge_indices[relation_id]
-        contribution = operator.relation_convs[relation_id](hidden, relation_edges)
-        assert torch.count_nonzero(contribution) > 0
-
-
-def test_graphconv_arms_aggregate_unnormalized_neighbor_sums() -> None:
-    """Every DIRGNN arm in the study runs through GraphConv, not the GCN path.
-
-    Their aggregation is a plain neighbour sum with no degree factor, pinned here against
-    an independent dense reference so that normalization leaking across from the GCN path
-    fails rather than quietly rescaling every DIRGNN result.
-    """
-    torch.manual_seed(0)
-    structural_graph = build_structural_heterograph(_chain_raw_graph())
-    model = StructuralHeterographDirGNNClassifier(
-        input_dim=3,
-        config=DirGNNConfig(
-            hidden_channels=4,
-            num_layers=1,
-            dropout=0.0,
-            convolution=DIRGNN_CONVOLUTION_GRAPHCONV,
-        ),
-    )
-    operator = model.layers[0].message_passing
-    num_nodes = int(structural_graph.num_nodes)
-    hidden = torch.randn(num_nodes, 4)
-
-    expected = operator.root_linear(hidden)
-    for relation_conv, relation_edges in zip(
-        operator.relation_convs,
-        structural_graph.relation_edge_indices,
-        strict=True,
-    ):
-        assert isinstance(relation_conv.conv_in, GraphConv)
-        assert not isinstance(relation_conv.conv_in, GCNConv)
-        assert not isinstance(relation_conv.conv_out, GCNConv)
-        adjacency = torch.zeros(num_nodes, num_nodes)
-        adjacency[relation_edges[1], relation_edges[0]] = 1.0
-        incoming = relation_conv.conv_in.lin_rel(adjacency @ hidden)
-        outgoing = relation_conv.conv_out.lin_rel(adjacency.t() @ hidden)
-        expected = expected + (
-            (1.0 - DIRGNN_DIRECTION_ALPHA) * incoming
-            + DIRGNN_DIRECTION_ALPHA * outgoing
-        )
-
-    torch.testing.assert_close(
-        operator(hidden, structural_graph.relation_edge_indices),
-        expected,
-    )
-
-
 def test_dirgnn_config_rejects_unknown_convolution() -> None:
     with pytest.raises(ValueError, match="Unsupported DirGNN convolution"):
         DirGNNConfig(convolution="graphsage")
-
-
-def test_structural_dirgnn_single_absent_relation_contributes_exactly_zero() -> None:
-    """Zero is the contract here, not a normalization collapsing: the branch convolutions
-    are bias-free with their root update suppressed, so an empty relation has nothing left
-    to contribute and the shared root term arrives separately.
-    """
-    operator = RelationAwareDirGNNConv(4, num_relations=3)
-    hidden = torch.randn(5, 4)
-    empty_edges = torch.empty((2, 0), dtype=torch.long)
-    relation_edge_indices = (
-        torch.tensor([[0, 1], [1, 2]], dtype=torch.long),
-        empty_edges,
-        torch.tensor([[2, 3], [3, 4]], dtype=torch.long),
-    )
-
-    absent_contribution = operator.relation_convs[1](hidden, empty_edges)
-    expected = operator.root_linear(hidden)
-    expected = expected + operator.relation_convs[0](hidden, relation_edge_indices[0])
-    expected = expected + operator.relation_convs[2](hidden, relation_edge_indices[2])
-
-    torch.testing.assert_close(absent_contribution, torch.zeros_like(hidden))
-    torch.testing.assert_close(operator(hidden, relation_edge_indices), expected)
-
-
-def test_structural_dirgnn_observed_connectivity_changes_the_encoding() -> None:
-    torch.manual_seed(0)
-    raw_graph = _chain_raw_graph()
-    observed_graph = build_structural_heterograph(raw_graph)
-    no_edge_graph = build_structural_heterograph(
-        raw_graph,
-        graph_connectivity=GRAPH_CONNECTIVITY_NO_EDGES,
-    )
-    model = StructuralHeterographDirGNNClassifier(
-        input_dim=3,
-        config=DirGNNConfig(hidden_channels=5, num_layers=1, dropout=0.0),
-    )
-    node_features = torch.randn(int(observed_graph.num_original_nodes), 3)
-    edge_features = torch.randn(int(observed_graph.num_edge_nodes), 3)
-
-    observed_hidden, observed_auxiliary = model._encode_structural_graph_slice(
-        observed_graph,
-        node_features,
-        edge_features,
-    )
-    no_edge_hidden, no_edge_auxiliary = model._encode_structural_graph_slice(
-        no_edge_graph,
-        node_features,
-        edge_features,
-    )
-
-    assert observed_auxiliary == no_edge_auxiliary == []
-    assert not torch.allclose(observed_hidden, no_edge_hidden)
-
-
-def test_structural_dirgnn_context_batch_matches_isolated_slices_and_gradients() -> None:
-    torch.manual_seed(0)
-    structural_graph = build_structural_heterograph(_chain_raw_graph())
-    assert all(
-        int(relation_edges.shape[1]) > 0
-        for relation_edges in structural_graph.relation_edge_indices
-    )
-    model = StructuralHeterographDirGNNClassifier(
-        input_dim=3,
-        config=DirGNNConfig(
-            hidden_channels=5,
-            num_layers=2,
-            dropout=0.0,
-            max_context_edges_per_batch=0,
-        ),
-    )
-    num_contexts = 3
-    node_features = torch.randn(
-        num_contexts,
-        int(structural_graph.num_original_nodes),
-        3,
-        requires_grad=True,
-    )
-    edge_features = torch.randn(
-        num_contexts,
-        int(structural_graph.num_edge_nodes),
-        3,
-        requires_grad=True,
-    )
-
-    batched_hidden, batched_auxiliary = model._encode_structural_graph_context_batch(
-        structural_graph,
-        node_features,
-        edge_features,
-    )
-    isolated_hidden = torch.stack(
-        [
-            model._encode_structural_graph_slice(
-                structural_graph,
-                node_features[context_index],
-                edge_features[context_index],
-            )[0]
-            for context_index in range(num_contexts)
-        ]
-    )
-
-    assert batched_auxiliary == []
-    torch.testing.assert_close(batched_hidden, isolated_hidden)
-
-    cotangent = torch.randn_like(batched_hidden)
-    (batched_hidden * cotangent).sum().backward()
-    batched_node_gradient = node_features.grad.detach().clone()
-    batched_edge_gradient = edge_features.grad.detach().clone()
-    batched_parameter_gradients = {
-        name: None if parameter.grad is None else parameter.grad.detach().clone()
-        for name, parameter in model.named_parameters()
-    }
-
-    model.zero_grad(set_to_none=True)
-    node_features.grad = None
-    edge_features.grad = None
-    (isolated_hidden * cotangent).sum().backward()
-
-    torch.testing.assert_close(node_features.grad, batched_node_gradient)
-    torch.testing.assert_close(edge_features.grad, batched_edge_gradient)
-    for name, parameter in model.named_parameters():
-        expected_gradient = batched_parameter_gradients[name]
-        if expected_gradient is None:
-            assert parameter.grad is None
-        else:
-            torch.testing.assert_close(parameter.grad, expected_gradient)
-
-    with torch.no_grad():
-        perturbed_node_features = node_features.detach().clone()
-        perturbed_edge_features = edge_features.detach().clone()
-        perturbed_node_features[1, :, 0].add_(100.0)
-        perturbed_edge_features[1, :, 0].sub_(100.0)
-        perturbed_hidden, _ = model._encode_structural_graph_context_batch(
-            structural_graph,
-            perturbed_node_features,
-            perturbed_edge_features,
-        )
-    torch.testing.assert_close(perturbed_hidden[0], batched_hidden.detach()[0])
-    torch.testing.assert_close(perturbed_hidden[2], batched_hidden.detach()[2])
-    assert not torch.allclose(perturbed_hidden[1], batched_hidden.detach()[1])
 
 
 _COMPONENT_DIRGNN_CONVOLUTIONS = (
@@ -1194,49 +731,32 @@ def test_component_graph_evaluation_budget_preserves_order_and_context_isolation
     torch.testing.assert_close(changed_hidden[0], batched_hidden[0])
     torch.testing.assert_close(changed_hidden[2], batched_hidden[2])
     assert not torch.allclose(changed_hidden[1], batched_hidden[1])
-    assert model.evaluation_context_batch_diagnostics() == {
-        "evaluation_max_context_edges_per_batch_requested": 1_000,
-        "evaluation_max_context_edges_per_batch_effective": 1_000,
-        "evaluation_context_count": 3,
-        "evaluation_budgeted_edges_per_context": 2,
-        "evaluation_contexts_per_graph_batch": 3,
-        "evaluation_graph_batch_count": 1,
-        "evaluation_budgeted_edges_per_full_graph_batch": 6,
-    }
 
 
-def _two_node_dense_prompt_pool() -> DensePromptPool:
-    """``position_mask`` masks the second position of the second batch row, leaving
-    exactly three valid contexts over a single line-digraph edge.
+def _two_node_context_pool() -> SimpleNamespace:
+    """Return a pool with three valid contexts over one line graph edge.
+
+    ``position_mask`` masks the second position of the second batch row.
     """
     generator = torch.Generator().manual_seed(17)
-    line_graph = DirectedLineGraph(
-        edge_index=torch.tensor([[0], [1]], dtype=torch.long),
-        pivot_node_index=torch.tensor([1], dtype=torch.long),
-        num_nodes=2,
-    )
-    return DensePromptPool(
-        pool=FeatureBankPool.TRAIN_SUPPORT,
-        line_graph=line_graph,
-        dense_features=torch.randn(
-            (2, 2, 2, 8),
-            generator=generator,
-            dtype=torch.float32,
+    raw_graph = _chain_raw_graph()
+    return SimpleNamespace(
+        raw_graph=raw_graph,
+        graph_connectivity=GRAPH_CONNECTIVITY_OBSERVED,
+        context_features=torch.randn(
+            (2, 2, 2, 8), generator=generator, dtype=torch.float32
         ),
-        node_labels=torch.tensor([1.0, 0.0], dtype=torch.float32),
-        original_edge_index=torch.tensor([[0, 1], [1, 2]], dtype=torch.long),
         position_mask=torch.tensor([[True, True], [True, False]]),
-        clean_inputs=torch.zeros(2, 0, dtype=torch.long),
-        corrupt_inputs=torch.zeros(2, 0, dtype=torch.long),
     )
 
 
 @pytest.mark.parametrize("convolution", _COMPONENT_DIRGNN_CONVOLUTIONS)
 def test_line_evaluation_context_budget_preserves_ordered_logits(
+    run_line_context_pool,
     convolution: str,
 ) -> None:
     torch.manual_seed(0)
-    pool = _two_node_dense_prompt_pool()
+    pool = _two_node_context_pool()
     model = DirGNNLineGraphClassifier(
         input_dim=8,
         config=DirGNNConfig(
@@ -1249,81 +769,12 @@ def test_line_evaluation_context_budget_preserves_ordered_logits(
     ).eval()
 
     with torch.no_grad():
-        serial_logits, serial_auxiliary = model.forward_prompt_pool(pool)
+        serial_logits, serial_auxiliary = run_line_context_pool(model, pool)
         model.configure_evaluation_context_edge_budget(64)
-        batched_logits, batched_auxiliary = model.forward_prompt_pool(pool)
+        batched_logits, batched_auxiliary = run_line_context_pool(model, pool)
 
     assert serial_auxiliary == batched_auxiliary == []
     torch.testing.assert_close(batched_logits, serial_logits)
-    assert model.evaluation_context_batch_diagnostics() == {
-        "evaluation_max_context_edges_per_batch_requested": 64,
-        "evaluation_max_context_edges_per_batch_effective": 64,
-        "evaluation_context_count": 3,
-        "evaluation_budgeted_edges_per_context": 1,
-        "evaluation_contexts_per_graph_batch": 3,
-        "evaluation_graph_batch_count": 1,
-        "evaluation_budgeted_edges_per_full_graph_batch": 3,
-    }
-
-
-@pytest.mark.parametrize("convolution", _COMPONENT_DIRGNN_CONVOLUTIONS)
-def test_incidence_evaluation_context_budget_preserves_ordered_logits(
-    convolution: str,
-) -> None:
-    torch.manual_seed(0)
-    structural_graph = build_structural_heterograph(_chain_raw_graph())
-    model = StructuralHeterographDirGNNClassifier(
-        input_dim=3,
-        config=DirGNNConfig(
-            hidden_channels=8,
-            num_layers=2,
-            dropout=0.0,
-            max_context_edges_per_batch=1,
-            convolution=convolution,
-        ),
-    ).eval()
-    node_features = torch.randn(
-        2,
-        2,
-        int(structural_graph.num_original_nodes),
-        3,
-    )
-    edge_features = torch.randn(
-        2,
-        2,
-        int(structural_graph.num_edge_nodes),
-        3,
-    )
-    position_mask = torch.tensor([[True, True], [True, False]])
-
-    with torch.no_grad():
-        serial_logits, serial_auxiliary = (
-            model.forward_structural_heterograph_prompt_features(
-                structural_graph=structural_graph,
-                node_features=node_features,
-                edge_features=edge_features,
-                position_mask=position_mask,
-            )
-        )
-        model.configure_evaluation_context_edge_budget(1_000)
-        batched_logits, batched_auxiliary = (
-            model.forward_structural_heterograph_prompt_features(
-                structural_graph=structural_graph,
-                node_features=node_features,
-                edge_features=edge_features,
-                position_mask=position_mask,
-            )
-        )
-
-    assert serial_auxiliary == batched_auxiliary == []
-    torch.testing.assert_close(batched_logits, serial_logits)
-    diagnostics = model.evaluation_context_batch_diagnostics()
-    assert diagnostics["evaluation_context_count"] == 3
-    assert diagnostics["evaluation_contexts_per_graph_batch"] == 3
-    assert diagnostics["evaluation_graph_batch_count"] == 1
-    assert diagnostics["evaluation_budgeted_edges_per_context"] == (
-        2 * int(structural_graph.edge_index.shape[1])
-    )
 
 
 def test_evaluation_context_budget_disconnected_batches_do_not_leak() -> None:
@@ -1341,28 +792,6 @@ def test_evaluation_context_budget_disconnected_batches_do_not_leak() -> None:
     line_model.configure_evaluation_context_edge_budget(1_000)
     line_features = torch.randn(3, 3, 3)
 
-    structural_graph = build_structural_heterograph(_chain_raw_graph())
-    incidence_model = StructuralHeterographDirGNNClassifier(
-        input_dim=3,
-        config=DirGNNConfig(
-            hidden_channels=8,
-            num_layers=2,
-            dropout=0.0,
-            max_context_edges_per_batch=1,
-        ),
-    ).eval()
-    incidence_model.configure_evaluation_context_edge_budget(1_000)
-    node_features = torch.randn(
-        3,
-        int(structural_graph.num_original_nodes),
-        3,
-    )
-    edge_features = torch.randn(
-        3,
-        int(structural_graph.num_edge_nodes),
-        3,
-    )
-
     with torch.no_grad():
         line_reference, _ = line_model._encode_graph_context_batch(
             line_features,
@@ -1374,36 +803,13 @@ def test_evaluation_context_budget_disconnected_batches_do_not_leak() -> None:
             changed_line_features,
             edge_index,
         )
-        incidence_reference, _ = (
-            incidence_model._encode_structural_graph_context_batch(
-                structural_graph,
-                node_features,
-                edge_features,
-            )
-        )
-        changed_node_features = node_features.clone()
-        changed_edge_features = edge_features.clone()
-        changed_node_features[1].add_(100.0)
-        changed_edge_features[1].sub_(100.0)
-        incidence_changed, _ = (
-            incidence_model._encode_structural_graph_context_batch(
-                structural_graph,
-                changed_node_features,
-                changed_edge_features,
-            )
-        )
 
     for context_index in (0, 2):
         torch.testing.assert_close(
             line_changed[context_index],
             line_reference[context_index],
         )
-        torch.testing.assert_close(
-            incidence_changed[context_index],
-            incidence_reference[context_index],
-        )
     assert not torch.allclose(line_changed[1], line_reference[1])
-    assert not torch.allclose(incidence_changed[1], incidence_reference[1])
 
 
 def test_evaluation_context_budget_requires_eval_mode_and_no_grad() -> None:
@@ -1421,28 +827,39 @@ def test_evaluation_context_budget_requires_eval_mode_and_no_grad() -> None:
 
     model.eval()
     with torch.enable_grad():
-        assert model.prompt_pool_context_chunk_size(
-            num_contexts=3,
-            num_nodes=3,
-            edge_index=edge_index,
-        ) == 1
+        assert (
+            model.prompt_pool_context_chunk_size(
+                num_contexts=3,
+                num_nodes=3,
+                edge_index=edge_index,
+            )
+            == 1
+        )
     model.train()
     with torch.no_grad():
-        assert model.prompt_pool_context_chunk_size(
-            num_contexts=3,
-            num_nodes=3,
-            edge_index=edge_index,
-        ) == 1
+        assert (
+            model.prompt_pool_context_chunk_size(
+                num_contexts=3,
+                num_nodes=3,
+                edge_index=edge_index,
+            )
+            == 1
+        )
     model.eval()
     with torch.no_grad():
-        assert model.prompt_pool_context_chunk_size(
-            num_contexts=3,
-            num_nodes=3,
-            edge_index=edge_index,
-        ) == 3
+        assert (
+            model.prompt_pool_context_chunk_size(
+                num_contexts=3,
+                num_nodes=3,
+                edge_index=edge_index,
+            )
+            == 3
+        )
 
 
-def test_evaluation_context_budget_is_not_serialized_and_rejects_invalid_values() -> None:
+def test_evaluation_context_budget_is_not_serialized_and_rejects_invalid_values() -> (
+    None
+):
     model = DirGNNLineGraphClassifier(
         input_dim=3,
         config=DirGNNConfig(
@@ -1454,8 +871,7 @@ def test_evaluation_context_budget_is_not_serialized_and_rejects_invalid_values(
     )
     config_before = asdict(model.config)
     state_before = {
-        key: value.detach().clone()
-        for key, value in model.state_dict().items()
+        key: value.detach().clone() for key, value in model.state_dict().items()
     }
 
     with pytest.raises(TypeError, match="not a boolean"):
@@ -1472,9 +888,8 @@ def test_evaluation_context_budget_is_not_serialized_and_rejects_invalid_values(
     assert all("evaluation" not in key for key in model.state_dict())
 
 
-# ---------------------------------------------------------------------------
-# SMPNN Pre-LN dual-residual core (arXiv:2411.00835 Section 3.1)
-# ---------------------------------------------------------------------------
+# The tests below check the SMPNN block, which uses pre-normalization and two
+# residual connections (arXiv:2411.00835, Section 3.1).
 
 
 class _RecordingMessagePassing(nn.Module):
@@ -1488,8 +903,7 @@ class _RecordingMessagePassing(nn.Module):
 
 
 def test_directed_graph_conv_core_is_identity_at_zero_residual_scale() -> None:
-    # Both residual paths collapse to identity when alpha1 == alpha2 == 0,
-    # regardless of the aggregated messages (SMPNN identity-style init limit).
+    # With alpha1 == alpha2 == 0, the block returns its input for any messages.
     torch.manual_seed(0)
     core = DirectedGraphConvCore(
         hidden_channels=6,
@@ -1520,10 +934,10 @@ def test_directed_graph_conv_core_default_residual_scale_is_learnable_scalar() -
         torch.testing.assert_close(alpha.detach(), torch.tensor(0.1))
 
 
-def test_directed_graph_conv_core_contribution_scales_linearly_in_residual_scale() -> None:
-    # Property 2 (mandated default): with the feed-forward sublayer disabled,
-    # the block contribution is exactly ``alpha1 * SiLU(update)`` and therefore
-    # scales linearly in the residual scale (delta at 0.2 == 2x delta at 0.1).
+def test_directed_graph_conv_core_contribution_scales_linearly_in_residual_scale() -> (
+    None
+):
+    # Without the feed-forward sublayer, the residual change scales linearly with alpha1.
     torch.manual_seed(0)
     core = DirectedGraphConvCore(
         hidden_channels=4,
@@ -1549,9 +963,8 @@ def test_directed_graph_conv_core_contribution_scales_linearly_in_residual_scale
 
 
 def test_directed_graph_conv_core_aggregates_over_prenorm_features() -> None:
-    # Pre-LN placement: the operator receives ``norm1(hidden)``; there is
-    # no post-residual normalization inside the core, so a large-magnitude input
-    # passes through the residual path un-normalized at the core level.
+    # The operator receives ``norm1(hidden)``. The block applies no normalization
+    # after the residual addition, so a large input keeps its scale in the output.
     torch.manual_seed(0)
     message_passing = _RecordingMessagePassing()
     core = DirectedGraphConvCore(
@@ -1561,7 +974,6 @@ def test_directed_graph_conv_core_aggregates_over_prenorm_features() -> None:
     )
     core.eval()
     assert hasattr(core, "norm1") and hasattr(core, "norm2")
-    assert not hasattr(core, "norm")  # old Post-LN attribute removed
     hidden = torch.randn(6, 4) * 100.0
     out = core(hidden)
 
@@ -1582,9 +994,7 @@ def test_directed_graph_conv_core_ffn_is_square() -> None:
 
 
 def test_directed_graph_conv_core_uses_silu_not_gelu() -> None:
-    # Reconstruct the Pre-LN dual-residual forward with the core's own weights.
-    # The SiLU reconstruction matches exactly; the GELU reconstruction differs,
-    # guarding against a regression back to the old GELU activation.
+    # Reconstruct the forward with SiLU, then check that GELU gives a different result.
     torch.manual_seed(0)
     core = DirectedGraphConvCore(
         hidden_channels=4,
@@ -1659,22 +1069,14 @@ def test_dirgnn_classifiers_route_through_upgraded_shared_core() -> None:
         assert isinstance(core.norm2, nn.LayerNorm)
         assert core.alpha1.numel() == 1 and core.alpha2.numel() == 1
 
-    structural_model = StructuralHeterographDirGNNClassifier(
-        input_dim=3,
-        config=DirGNNConfig(hidden_channels=5, num_layers=3, dropout=0.0),
-    )
-    assert isinstance(structural_model.final_norm, nn.LayerNorm)
-    assert len(structural_model.layers) == 3
-    for core in structural_model.layers:
-        assert isinstance(core, DirectedGraphConvCore)
-        assert core.alpha1.numel() == 1 and core.alpha2.numel() == 1
-
 
 def test_line_dirgnn_applies_final_norm_before_readout() -> None:
     torch.manual_seed(0)
     model = DirGNNLineGraphClassifier(
         input_dim=3,
-        config=DirGNNConfig(hidden_channels=6, out_channels=1, num_layers=2, dropout=0.0),
+        config=DirGNNConfig(
+            hidden_channels=6, out_channels=1, num_layers=2, dropout=0.0
+        ),
     )
     model.eval()
     captured: dict[str, torch.Tensor] = {}
@@ -1692,38 +1094,78 @@ def test_line_dirgnn_applies_final_norm_before_readout() -> None:
 
     # The readout consumes the final_norm output, applied after the layer loop.
     torch.testing.assert_close(hidden, captured["output"])
-    # final_norm is not a no-op: the residual stream feeding it is un-normalized.
+    # final_norm changes its input, because the residual stream is not normalized.
     assert not torch.allclose(captured["input"], captured["output"])
     # LayerNorm bounds the readout stream even though the residual stream was large.
     assert hidden.abs().max() < 10.0
 
 
-def test_structural_dirgnn_applies_final_norm_before_readout() -> None:
-    torch.manual_seed(0)
-    raw_graph = _chain_raw_graph()
-    structural_graph = build_structural_heterograph(raw_graph)
-    model = StructuralHeterographDirGNNClassifier(
-        input_dim=3,
-        config=DirGNNConfig(hidden_channels=6, out_channels=1, num_layers=2, dropout=0.0),
-    )
+def _chunk_sizes_in_both_modes(model, **kwargs: object) -> tuple[int, int]:
+    """Return the chunk size one model picks while training and evaluating."""
+    model.train()
+    with torch.enable_grad():
+        training = int(model.prompt_pool_context_chunk_size(**kwargs))
     model.eval()
-    captured: dict[str, torch.Tensor] = {}
+    with torch.no_grad():
+        evaluation = int(model.prompt_pool_context_chunk_size(**kwargs))
+    return training, evaluation
 
-    def _hook(_module, inputs, output) -> None:
-        captured["input"] = inputs[0]
-        captured["output"] = output
 
-    handle = model.final_norm.register_forward_hook(_hook)
-    node_features = torch.randn(int(structural_graph.num_original_nodes), 3)
-    edge_features = torch.randn(int(structural_graph.num_edge_nodes), 3)
+@pytest.mark.parametrize(
+    "graph_connectivity",
+    [GRAPH_CONNECTIVITY_OBSERVED, GRAPH_CONNECTIVITY_NO_EDGES],
+)
+def test_zero_edge_budget_batches_every_context_in_both_modes(
+    graph_connectivity: str,
+) -> None:
+    # A limit of zero keeps all contexts in one batch during training and evaluation.
 
-    hidden, _ = model._encode_structural_graph_slice(
-        structural_graph,
-        node_features,
-        edge_features,
+    component_graph = build_component_graph(
+        _chain_raw_graph(),
+        graph_connectivity=graph_connectivity,
     )
-    handle.remove()
+    model = ComponentGraphDirGNNClassifier(
+        input_dim=3,
+        config=DirGNNConfig(
+            hidden_channels=8,
+            num_layers=1,
+            dropout=0.0,
+            max_context_edges_per_batch=0,
+        ),
+    )
 
-    torch.testing.assert_close(hidden, captured["output"])
-    assert not torch.allclose(captured["input"], captured["output"])
-    assert hidden.abs().max() < 10.0
+    training, evaluation = _chunk_sizes_in_both_modes(
+        model,
+        num_contexts=4096,
+        num_nodes=int(component_graph.raw_graph.num_nodes),
+        edge_index=component_graph.message_edge_index,
+    )
+
+    assert training == evaluation == 4096
+
+
+def test_positive_edge_budget_binds_identically_in_both_modes() -> None:
+    component_graph = build_component_graph(
+        _chain_raw_graph(),
+        graph_connectivity=GRAPH_CONNECTIVITY_OBSERVED,
+    )
+    message_edges = int(component_graph.message_edge_index.shape[1])
+    assert message_edges > 0
+    model = ComponentGraphDirGNNClassifier(
+        input_dim=3,
+        config=DirGNNConfig(
+            hidden_channels=8,
+            num_layers=1,
+            dropout=0.0,
+            max_context_edges_per_batch=4 * message_edges,
+        ),
+    )
+
+    training, evaluation = _chunk_sizes_in_both_modes(
+        model,
+        num_contexts=4096,
+        num_nodes=int(component_graph.raw_graph.num_nodes),
+        edge_index=component_graph.message_edge_index,
+    )
+
+    assert training == evaluation == 4

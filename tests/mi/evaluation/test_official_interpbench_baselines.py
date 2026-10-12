@@ -1,22 +1,17 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from contextlib import contextmanager
-import hashlib
 import json
 import os
+from dataclasses import dataclass
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import torch
 
-from mi.evaluation import official_interpbench_baselines as official
 from mi.evaluation import official_interpbench_api as official_api
-
-
-_TEST_HUB_CLIENT_VERSION = "0.36.2"
+from mi.evaluation import official_interpbench_baselines as official
 
 
 @pytest.fixture(autouse=True)
@@ -24,7 +19,7 @@ def allocated_cuda_for_unit_tests(
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Keep adapter unit tests executable without claiming a real CUDA run."""
+    """Mock CUDA placement for CPU adapter tests."""
     if request.node.get_closest_marker("requires_data") is not None:
         return
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -44,14 +39,13 @@ class _FakeConfig:
             setattr(self, name, value)
 
 
-class _FakeBaseModelLoader:
-    def __init__(self, case: Any) -> None:
-        self.case = case
-
-
-class _FakeModelLoader(_FakeBaseModelLoader):
-    def __init__(self, case: Any) -> None:
-        raise AssertionError("The official loader's default cache initializer was used.")
+def _native_circuit() -> SimpleNamespace:
+    source = _FakeNode("blocks.0.attn.hook_result", 0)
+    query = _FakeNode("blocks.1.hook_q_input", 1)
+    value = _FakeNode("blocks.1.hook_v_input", 1)
+    return SimpleNamespace(
+        nodes={source, query, value}, edges={(source, query), (source, value)}
+    )
 
 
 class _FakeRunner:
@@ -102,9 +96,7 @@ class _FakeRunner:
         type(self).events.append("run")
         if type(self).runner_id == "sp":
             type(self).training_started = True
-        node_a = _FakeNode("a", 0)
-        node_b = _FakeNode("b")
-        return SimpleNamespace(nodes={node_a, node_b}, edges={(node_a, node_b)})
+        return _native_circuit()
 
 
 class _FakeEAPRunner(_FakeRunner):
@@ -115,11 +107,12 @@ class _FakeEAPRunner(_FakeRunner):
 
     def run(self, model_loader: Any) -> Any:
         type(self).events.append("run")
-        return mask_gradient_prune_scores(model=model_loader)
+        mask_gradient_prune_scores(model=model_loader)
+        return _native_circuit()
 
 
 def mask_gradient_prune_scores(**kwargs: Any) -> dict[str, object]:
-    """Stand in for the module-global callable imported by the official runner."""
+    """Stand in for the function that the InterpBench runner imports."""
     _FakeEAPRunner.events.append("score")
     return {"model": kwargs["model"]}
 
@@ -130,6 +123,11 @@ class _FakeACDCRunner(_FakeRunner):
     events: list[str] = []
     runner_id = "acdc"
 
+    def run_using_model_loader(self, model_loader: Any) -> tuple[Any, Any]:
+        self.case.get_clean_data(max_samples=self.config.data_size)
+        self.case.get_corrupted_data(max_samples=self.config.data_size)
+        return super().run_using_model_loader(model_loader)
+
 
 class _FakeSPRunner(_FakeRunner):
     calls: list[tuple[str, Any, _FakeConfig, Any]] = []
@@ -137,6 +135,49 @@ class _FakeSPRunner(_FakeRunner):
     events: list[str] = []
     training_started = False
     runner_id = "sp"
+
+    def run(self, model_loader: Any) -> Any:
+        model = _SPModel()
+        trainer = train_edge_sp if self.config.edgewise else train_sp
+        trainer(
+            args=self.config,
+            masked_model=model,
+            all_task_things=SimpleNamespace(
+                validation_metric=lambda values: values.square().mean()
+            ),
+        )
+        return super().run(model_loader)
+
+
+class _SPModel(torch.nn.Module):
+    beta, gamma, zeta = 2 / 3, -0.1, 1.1
+
+    def __init__(self):
+        super().__init__()
+        self.gates = torch.nn.Parameter(torch.tensor([[-0.5, 0.5]]))
+        self._mask_logits_dict = {"blocks.0.attn.hook_q": self.gates}
+        self._mask_parameter_dict = {"blocks.0.hook_q_input": self.gates}
+        self.hook_point_to_parents = {"blocks.0.hook_q_input": ["hook_embed"]}
+
+    def regularization_loss(self):
+        return self.gates.sigmoid().mean()
+
+
+def train_sp(*, args, masked_model, all_task_things):
+    for _ in range(args.epochs):
+        fidelity = all_task_things.validation_metric(
+            masked_model.gates + torch.rand_like(masked_model.gates)
+        )
+        loss = fidelity + args.lambda_reg * masked_model.regularization_loss()
+        loss.backward()
+        with torch.no_grad():
+            masked_model.gates -= args.lr * masked_model.gates.grad
+            masked_model.gates.grad = None
+    all_task_things.validation_metric(masked_model.gates)
+    return masked_model, {}
+
+
+train_edge_sp = train_sp
 
 
 class _FakeDataset:
@@ -179,6 +220,42 @@ class _FakeCase:
         return _FakeDataset(max_samples + self.returned_offset)
 
 
+class _CategoricalIdDataset:
+    def __init__(self, targets: torch.Tensor) -> None:
+        self.inputs = torch.zeros(targets.shape, dtype=torch.long)
+        self.targets = targets
+
+    def __len__(self) -> int:
+        return len(self.inputs)
+
+    def get_inputs(self) -> torch.Tensor:
+        return self.inputs
+
+    def get_targets(self) -> torch.Tensor:
+        return self.targets
+
+
+class _CategoricalIdCase:
+    def __init__(self, targets: torch.Tensor, *, num_classes: int) -> None:
+        self.dataset = _CategoricalIdDataset(targets)
+        self.num_classes = num_classes
+
+    def is_categorical(self) -> bool:
+        return True
+
+    def get_hl_model(self, *, device: str) -> Any:
+        assert device == "cpu"
+        return SimpleNamespace(cfg=SimpleNamespace(d_vocab_out=self.num_classes))
+
+    def get_clean_data(self, *, max_samples: int) -> _CategoricalIdDataset:
+        assert max_samples == len(self.dataset)
+        return self.dataset
+
+    def get_corrupted_data(self, *, max_samples: int) -> _CategoricalIdDataset:
+        assert max_samples == len(self.dataset)
+        return self.dataset
+
+
 def _baseline_config(
     tmp_path: Path,
     *,
@@ -189,7 +266,6 @@ def _baseline_config(
     values: dict[str, object] = {
         "method_id": method_id,
         "output_root": tmp_path / "output",
-        "model_cache_dir": tmp_path / "cache",
         "device": "cuda:0",
         "data_size": 10,
         "seed": 42,
@@ -203,17 +279,77 @@ def _baseline_config(
     return official.OfficialInterpBenchBaselineConfig(**values)
 
 
-@pytest.fixture(scope="session")
-def official_model_cache() -> Path:
-    configured = os.environ.get("MI_INTERPBENCH_MODEL_CACHE", "").strip()
-    if not configured:
-        raise RuntimeError(
-            "MI_INTERPBENCH_MODEL_CACHE must name the pre-materialized cache used "
-            "by the real-runner smoke tests."
-        )
-    path = Path(configured)
-    path.mkdir(parents=True, exist_ok=True)
-    return path.resolve()
+@pytest.mark.parametrize("edgewise", [False, True])
+def test_sp_retention_preserves_training_and_rng(tmp_path, edgewise):
+    original = train_sp
+    config = SimpleNamespace(epochs=3, lambda_reg=0.2, lr=0.01)
+    data = SimpleNamespace(validation_metric=lambda values: values.square().mean())
+    control = _SPModel()
+    torch.manual_seed(12)
+    original(args=config, masked_model=control, all_task_things=data)
+    expected_rng = torch.random.get_rng_state()
+    observed = _SPModel()
+    torch.manual_seed(12)
+    method = (
+        "subnetwork_probing_edgewise" if edgewise else "subnetwork_probing_nodewise"
+    )
+    with official._retain_sp_training(_FakeSPRunner, method, tmp_path):
+        trainer = train_edge_sp if edgewise else train_sp
+        trainer(args=config, masked_model=observed, all_task_things=data)
+        assert not (tmp_path / "native_gates.pt").exists()
+    assert torch.equal(expected_rng, torch.random.get_rng_state())
+    assert torch.equal(control.gates, observed.gates)
+    assert "regularization_loss" not in vars(observed)
+    retained = torch.load(tmp_path / "native_gates.pt", weights_only=True)
+    assert retained["training_losses"].shape == (3, 2)
+    assert set(retained["trajectory"]) == {0, 3}
+    assert torch.equal(next(iter(retained["trajectory"][3].values())), observed.gates)
+    assert torch.equal(next(iter(retained["logits"].values())), observed.gates)
+    assert retained["parents"] == (observed.hook_point_to_parents if edgewise else {})
+    assert train_sp is original
+
+
+def test_sp_observers_restore_callbacks_after_failure(tmp_path, monkeypatch):
+    import sys
+
+    model = _SPModel()
+    metric = lambda values: values.square().mean()
+    data = SimpleNamespace(validation_metric=metric)
+
+    def fail(**kwargs):
+        raise RuntimeError("trainer failed")
+
+    monkeypatch.setattr(sys.modules[__name__], "train_sp", fail)
+    with pytest.raises(RuntimeError, match="trainer failed"):
+        with official._retain_sp_training(
+            _FakeSPRunner, "subnetwork_probing_nodewise", tmp_path
+        ):
+            train_sp(args=SimpleNamespace(), masked_model=model, all_task_things=data)
+    assert data.validation_metric is metric
+    assert "regularization_loss" not in vars(model)
+    assert train_sp is fail
+
+
+def test_official_case_proxy_presents_integer_targets_as_upstream_one_hot() -> None:
+    target_ids = torch.tensor(
+        [
+            [-100, 1, 2, 3, 4, 5],
+            [-100, 18, 17, 16, 15, 14],
+        ]
+    )
+    case = _CategoricalIdCase(target_ids, num_classes=19)
+    proxied = official._OfficialCategoricalCaseProxy(case).get_clean_data(max_samples=2)
+
+    targets = proxied.get_targets()
+    assert len(proxied) == 2
+    assert targets.shape == (2, 6, 19)
+    assert torch.equal(targets.argmax(dim=-1)[:, 0], torch.zeros(2, dtype=torch.long))
+    assert torch.equal(targets.argmax(dim=-1)[:, 1:], target_ids[:, 1:])
+    assert proxied.get_inputs() is case.dataset.inputs
+
+    case.dataset.targets[0, 3] = -100
+    with pytest.raises(ValueError, match="masked categorical targets after BOS"):
+        official._OfficialCategoricalCaseProxy(case).get_clean_data(max_samples=2)
 
 
 @pytest.fixture
@@ -230,11 +366,11 @@ def fake_official_api(monkeypatch: pytest.MonkeyPatch) -> Any:
         acdc_runner_class=_FakeACDCRunner,
         sp_config_class=_FakeConfig,
         sp_runner_class=_FakeSPRunner,
-        model_loader_class=_FakeModelLoader,
-        base_model_loader_class=_FakeBaseModelLoader,
         get_cases=lambda **kwargs: [],
         patchable_model=lambda *args, **kwargs: None,
         tl_acdc_correspondence_class=object,
+        circuit_class=object,
+        circuit_node_class=_FakeNode,
         build_circuit=lambda *args, **kwargs: None,
         build_from_acdc_correspondence=lambda *args, **kwargs: None,
         calculate_fpr_and_tpr=lambda *args, **kwargs: None,
@@ -242,39 +378,64 @@ def fake_official_api(monkeypatch: pytest.MonkeyPatch) -> Any:
         prepare_circuit_for_evaluation=lambda *args, **kwargs: None,
         get_gt_circuit=lambda *args, **kwargs: None,
     )
-    monkeypatch.setattr(official, "_load_official_interpbench_api", lambda: api)
-
-    def fake_materialize(*, case_id: str, cache_dir: Path):
-        return official._MaterializedModelArtifacts(
-            case_id=case_id,
-            cache_dir=cache_dir,
-            resolved_revision=official.OFFICIAL_INTERPBENCH_MODEL_REVISION,
-            paths={
-                role: cache_dir / filename
-                for role, filename in official.OFFICIAL_INTERPBENCH_MODEL_FILES.items()
-            },
-            hashes={role: "0" * 64 for role in official.OFFICIAL_INTERPBENCH_MODEL_FILES},
-            sizes={role: 1 for role in official.OFFICIAL_INTERPBENCH_MODEL_FILES},
-            prematerialization_seconds=0.25,
-            hub_client_version=_TEST_HUB_CLIENT_VERSION,
-        )
-
-    @contextmanager
-    def fake_timed_hub_access(_materialized):
-        yield
-
     monkeypatch.setattr(
         official,
-        "_prematerialize_official_model_artifacts",
-        fake_materialize,
-    )
-    monkeypatch.setattr(official, "_pinned_timed_hub_access", fake_timed_hub_access)
-    monkeypatch.setattr(
-        official,
-        "_verify_materialized_model_artifacts_unchanged",
-        lambda materialized: None,
+        "_load_official_interpbench_api",
+        lambda _method_id=None: api,
     )
     return api
+
+
+class _FakeStagedCase:
+    """A case whose correspondence records how the loader asked for it."""
+
+    def __init__(self, case_id: str = "3") -> None:
+        self.case_id = case_id
+        self.correspondence_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    def get_name(self) -> str:
+        return self.case_id
+
+    def get_correspondence(self, *args: Any, **kwargs: Any) -> str:
+        self.correspondence_calls.append((args, dict(kwargs)))
+        return "correspondence"
+
+
+def test_staged_model_loader_reads_the_staged_case_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task_calls: list[tuple[str, str]] = []
+
+    def load_interpbench_task(case_id: str, device: str = "cpu") -> SimpleNamespace:
+        task_calls.append((case_id, device))
+        return SimpleNamespace(model="staged-model")
+
+    monkeypatch.setattr(
+        "mi.data.interpbench.load_interpbench_task", load_interpbench_task
+    )
+    case = _FakeStagedCase("3")
+    loader = official.StagedInterpBenchModelLoader(case)
+
+    correspondence, model = loader.load_ll_model_and_correspondence(
+        device="cuda:0",
+        output_dir="unused",
+        same_size=False,
+        use_pos_embed=False,
+    )
+
+    assert (correspondence, model) == ("correspondence", "staged-model")
+    assert task_calls == [("3", "cuda:0")]
+    # The runners' correspondence keywords reach the case unchanged.
+    assert case.correspondence_calls == [((), {"use_pos_embed": False})]
+    # The InterpBench runners derive their output directories from this name.
+    assert str(loader) == loader.get_output_suffix() == "interp_bench"
+
+
+def test_staged_model_loader_refuses_same_size_models() -> None:
+    loader = official.StagedInterpBenchModelLoader(_FakeStagedCase("3"))
+
+    with pytest.raises(ValueError, match="Expected same_size=False"):
+        loader.load_ll_model_and_correspondence(device="cuda:0", same_size=True)
 
 
 @pytest.mark.parametrize(
@@ -312,7 +473,6 @@ def test_dispatches_only_through_official_model_loader_entrypoint(
     elapsed_values = iter((10.0, 11.0, 13.5, 15.0))
     monkeypatch.setattr(official.time, "perf_counter", lambda: next(elapsed_values))
     output_root = tmp_path / f"output-{method_id}"
-    cache_dir = tmp_path / "model-cache"
     previous_cwd = Path.cwd()
     monkeypatch.setenv("WANDB_DIR", str(tmp_path / "outer-wandb"))
 
@@ -322,7 +482,6 @@ def test_dispatches_only_through_official_model_loader_entrypoint(
             tmp_path,
             method_id=method_id,
             output_root=output_root,
-            model_cache_dir=cache_dir,
             data_size=10,
             integrated_grad_steps=10,
             sp_epochs=3000,
@@ -349,12 +508,16 @@ def test_dispatches_only_through_official_model_loader_entrypoint(
     assert result.method_runtime_seconds == 2.5
     assert result.case_id == "3"
     assert output_root.is_dir()
-    assert cache_dir.is_dir()
+    native = json.loads((output_root / "native_circuit.json").read_text())
+    assert {edge["target"]["name"] for edge in native["edges"]} == {
+        "blocks.1.hook_q_input",
+        "blocks.1.hook_v_input",
+    }
     assert len(expected_runner.calls) == 1
     _, _, official_config, loader = expected_runner.calls[0]
-    assert isinstance(loader, _FakeModelLoader)
-    assert loader.cache_dir == str(cache_dir.resolve())
+    assert isinstance(loader, official.StagedInterpBenchModelLoader)
     assert loader.case.get_name() == "3"
+    assert result.model_loader_class == "StagedInterpBenchModelLoader"
     assert official_config.kwargs["device"] == "cuda:0"
     assert official_config.kwargs["output_dir"] == str(output_root.resolve())
     assert official_config.kwargs["using_wandb"] is False
@@ -429,7 +592,6 @@ def test_eap_times_complete_official_scores_before_thresholding_or_evaluation(
             tmp_path,
             method_id=method_id,
             output_root=tmp_path / f"output-{method_id}",
-            model_cache_dir=tmp_path / "model-cache",
             integrated_grad_steps=10,
         ),
     )
@@ -500,7 +662,6 @@ def test_result_serializes_only_official_discrete_evaluation(
             tmp_path,
             method_id="subnetwork_probing_nodewise",
             output_root=tmp_path / "output",
-            model_cache_dir=tmp_path / "cache",
             data_size=11,
         ),
     ).to_dict()
@@ -508,10 +669,12 @@ def test_result_serializes_only_official_discrete_evaluation(
     assert result["official_runner"] == {
         "class": "_FakeSPRunner",
         "config_class": "_FakeConfig",
-        "model_loader_class": "_FakeModelLoader",
+        "model_loader_class": "StagedInterpBenchModelLoader",
         "entrypoint": "run_using_model_loader",
+        "model_source": "staged_interpbench_case_files",
         "variant_config": {"edgewise": False},
     }
+    assert "model_artifacts" not in result
     assert result["reported_variant"] == "nodewise"
     assert result["runtime"] == {
         "scope": "official_runner.run_using_model_loader",
@@ -562,7 +725,7 @@ def test_result_serializes_only_official_discrete_evaluation(
         }
     ]
     serialized = json.dumps(result, sort_keys=True)
-    for forbidden_field in ("auroc", "average_precision", "raw_scores"):
+    for forbidden_field in ("auroc", "raw_scores"):
         assert forbidden_field not in serialized
 
 
@@ -571,7 +734,7 @@ def test_rejects_any_device_other_than_exact_cuda_zero(
     tmp_path: Path,
     device: str,
 ) -> None:
-    with pytest.raises(ValueError, match="exact allocated device 'cuda:0'"):
+    with pytest.raises(ValueError, match="require device 'cuda:0'"):
         official.run_official_interpbench_baseline(
             case=_FakeCase(),
             config=_baseline_config(
@@ -603,47 +766,7 @@ def test_refuses_to_reuse_an_existing_output_root(tmp_path: Path) -> None:
             config=_baseline_config(
                 tmp_path,
                 output_root=output_root,
-                model_cache_dir=tmp_path / "cache",
             ),
-        )
-
-
-@pytest.mark.parametrize(
-    ("output_parts", "cache_parts"),
-    [
-        (("shared",), ("shared",)),
-        (("shared", "output"), ("shared",)),
-        (("shared",), ("shared", "cache")),
-    ],
-)
-def test_requires_disjoint_output_and_model_cache_roots(
-    tmp_path: Path,
-    output_parts: tuple[str, ...],
-    cache_parts: tuple[str, ...],
-) -> None:
-    with pytest.raises(ValueError, match="must be disjoint"):
-        official.run_official_interpbench_baseline(
-            case=_FakeCase(),
-            config=_baseline_config(
-                tmp_path,
-                output_root=tmp_path.joinpath(*output_parts),
-                model_cache_dir=tmp_path.joinpath(*cache_parts),
-            ),
-        )
-
-
-def test_requires_runtime_roots_outside_the_superproject(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    repo_root = (tmp_path / "repo").resolve()
-    repo_root.mkdir()
-    monkeypatch.setattr(official, "get_repo_root", lambda: repo_root)
-
-    with pytest.raises(ValueError, match="must be outside the superproject"):
-        official._require_runtime_roots_outside_superproject(
-            output_root=repo_root / "runner-output",
-            model_cache_dir=tmp_path / "model-cache",
         )
 
 
@@ -762,6 +885,82 @@ def test_subnetwork_probing_sampling_requires_observed_native_counts(
         )
 
 
+def test_acdc_explicit_data_seeds_reach_the_official_case_and_are_hashed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_official_api: Any,
+) -> None:
+    class _TensorDataset:
+        def __init__(self, seed: int, size: int) -> None:
+            self.inputs = (
+                torch.arange(size * 2, dtype=torch.long).reshape(size, 2) + seed
+            )
+            self.targets = self.inputs.float() / 10.0
+
+        def __len__(self) -> int:
+            return len(self.inputs)
+
+        def get_inputs(self) -> torch.Tensor:
+            return self.inputs
+
+        def get_targets(self) -> torch.Tensor:
+            return self.targets
+
+    class _SeededCase(_FakeCase):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls: list[tuple[str, int, int]] = []
+
+        def get_clean_data(self, *, max_samples: int, seed: int) -> _TensorDataset:
+            self.calls.append(("clean", max_samples, seed))
+            return _TensorDataset(seed, max_samples)
+
+        def get_corrupted_data(self, *, max_samples: int, seed: int) -> _TensorDataset:
+            self.calls.append(("corrupted", max_samples, seed))
+            return _TensorDataset(seed, max_samples)
+
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device: "test-gpu")
+    case = _SeededCase()
+
+    result = official.run_official_interpbench_baseline(
+        case=case,
+        config=_baseline_config(
+            tmp_path,
+            method_id="acdc",
+            clean_data_seed=44,
+            corrupted_data_seed=45,
+        ),
+    ).to_dict()
+
+    assert case.calls == [("clean", 10, 44), ("corrupted", 10, 45)]
+    assert result["sampling"]["case_sampling_seed_scope"] == (
+        "explicit_acdc_data_seed_pair"
+    )
+    assert result["sampling"]["explicit_data_seeds"] == {
+        "clean": 44,
+        "corrupted": 45,
+    }
+    observations = result["sampling"]["observed_seeded_datasets"]
+    assert observations["clean"]["seed"] == 44
+    assert observations["corrupted"]["seed"] == 45
+    for kind in ("clean", "corrupted"):
+        assert len(observations[kind]["inputs_sha256"]) == 64
+        assert len(observations[kind]["targets_sha256"]) == 64
+
+
+def test_acdc_explicit_data_seeds_must_be_a_pair(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="must be set together"):
+        official.run_official_interpbench_baseline(
+            case=_FakeCase(),
+            config=_baseline_config(
+                tmp_path,
+                method_id="acdc",
+                clean_data_seed=42,
+            ),
+        )
+
+
 def test_subnetwork_probing_rejects_unexpected_request_at_fetch_time() -> None:
     observed_case = official._ObservedCaseProxy(_FakeCase(), data_size=5)
 
@@ -787,7 +986,7 @@ def test_subnetwork_probing_observation_rejects_inconsistent_dataset_lengths() -
 @pytest.mark.parametrize(
     ("clean_count", "corrupted_count", "message"),
     [
-        (0, 0, "invalid cardinality"),
+        (0, 0, "invalid size"),
         (13, 13, "exceeds the requested maximum"),
         (11, 12, "clean and corrupted dataset counts do not agree"),
     ],
@@ -908,460 +1107,11 @@ def test_edgewise_process_context_restores_environment_after_failure(
     assert os.environ["WANDB_DIR"] == str(tmp_path / "outer-wandb")
 
 
-def _pinned_dependency_modules(repo_root: Path) -> dict[str, object]:
-    modules: dict[str, object] = {}
-    for dependency_path, module_names in (
-        official_api._OFFICIAL_DEPENDENCY_IMPORT_MODULES.items()
-    ):
-        for module_name in module_names:
-            origin = repo_root / dependency_path / f"{module_name.replace('.', '_')}.py"
-            origin.parent.mkdir(parents=True, exist_ok=True)
-            origin.write_text("", encoding="utf-8")
-            module = ModuleType(module_name)
-            module.__file__ = str(origin)
-            modules[module_name] = module
-    for package_name, dependency_path in (
-        official_api._OFFICIAL_DEPENDENCY_IMPORT_PREFIXES.items()
-    ):
-        package_root = repo_root / dependency_path / package_name
-        package_root.mkdir(parents=True, exist_ok=True)
-        module = ModuleType(package_name)
-        module.__path__ = [str(package_root)]
-        modules[package_name] = module
-    return modules
-
-
-def test_requires_dependency_imports_from_pinned_worktrees(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    repo_root = tmp_path / "repo"
-    modules = _pinned_dependency_modules(repo_root)
-    monkeypatch.setattr(official_api, "get_repo_root", lambda: repo_root)
-    monkeypatch.setattr(
-        official_api.importlib,
-        "import_module",
-        lambda module_name: modules[module_name],
-    )
-    monkeypatch.setattr(
-        official_api,
-        "_loaded_dependency_modules",
-        lambda: tuple(modules.items()),
-    )
-
-    official_api.require_official_dependency_import_origins()
-
-
-@pytest.mark.parametrize(
-    ("module_name", "dependency_path", "namespace_package"),
-    [
-        ("subnetwork_probing", "submodules/acdc", True),
-        ("subnetwork_probing.masked_transformer", "submodules/acdc", False),
-        ("subnetwork_probing.shadow_child", "submodules/acdc", False),
-        ("auto_circuit.data", "submodules/auto-circuit", False),
-    ],
-)
-def test_rejects_dependency_shadow_imports(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    module_name: str,
-    dependency_path: str,
-    namespace_package: bool,
-) -> None:
-    repo_root = tmp_path / "repo"
-    modules = _pinned_dependency_modules(repo_root)
-
-    shadow_root = tmp_path / "site-packages" / module_name.replace(".", "/")
-    shadow_module = ModuleType(module_name)
-    if namespace_package:
-        shadow_root.mkdir(parents=True)
-        shadow_module.__path__ = [str(shadow_root)]
-    else:
-        shadow_origin = shadow_root.with_suffix(".py")
-        shadow_origin.parent.mkdir(parents=True, exist_ok=True)
-        shadow_origin.write_text("", encoding="utf-8")
-        shadow_module.__file__ = str(shadow_origin)
-    modules[module_name] = shadow_module
-
-    monkeypatch.setattr(official_api, "get_repo_root", lambda: repo_root)
-    monkeypatch.setattr(
-        official_api.importlib,
-        "import_module",
-        lambda required_name: modules[required_name],
-    )
-    monkeypatch.setattr(
-        official_api,
-        "_loaded_dependency_modules",
-        lambda: tuple(modules.items()),
-    )
-
-    with pytest.raises(RuntimeError, match=f"outside the pinned {dependency_path}"):
-        official_api.require_official_dependency_import_origins()
-
-
-def test_rejects_shadow_search_path_on_pinned_subnetwork_probing_package(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    repo_root = tmp_path / "repo"
-    modules = _pinned_dependency_modules(repo_root)
-    pinned_package = repo_root / "submodules/acdc/subnetwork_probing"
-    pinned_init = pinned_package / "__init__.py"
-    pinned_init.write_text("", encoding="utf-8")
-    shadow_package = tmp_path / "site-packages/subnetwork_probing"
-    shadow_package.mkdir(parents=True)
-    package = ModuleType("subnetwork_probing")
-    package.__file__ = str(pinned_init)
-    package.__path__ = [str(pinned_package), str(shadow_package)]
-    modules["subnetwork_probing"] = package
-    monkeypatch.setattr(official_api, "get_repo_root", lambda: repo_root)
-    monkeypatch.setattr(
-        official_api.importlib,
-        "import_module",
-        lambda required_name: modules[required_name],
-    )
-    monkeypatch.setattr(
-        official_api,
-        "_loaded_dependency_modules",
-        lambda: tuple(modules.items()),
-    )
-
-    with pytest.raises(RuntimeError, match="outside the pinned submodules/acdc"):
-        official_api.require_official_dependency_import_origins()
-
-
-def _materialized_model_fixture(
-    tmp_path: Path,
-    *,
-    case_id: str = "3",
-) -> tuple[official._MaterializedModelArtifacts, dict[str, bytes]]:
-    cache_dir = (tmp_path / "model-cache").resolve()
-    snapshot_root = (
-        cache_dir
-        / "models--cybershiptrooper--InterpBench"
-        / "snapshots"
-        / official.OFFICIAL_INTERPBENCH_MODEL_REVISION
-        / case_id
-    )
-    snapshot_root.mkdir(parents=True)
-    contents = {"model": b"model-bytes", "config": b"config-bytes"}
-    paths: dict[str, Path] = {}
-    for role, filename in official.OFFICIAL_INTERPBENCH_MODEL_FILES.items():
-        path = snapshot_root / filename
-        path.write_bytes(contents[role])
-        paths[role] = path.resolve()
-    materialized = official._MaterializedModelArtifacts(
-        case_id=case_id,
-        cache_dir=cache_dir,
-        resolved_revision=official.OFFICIAL_INTERPBENCH_MODEL_REVISION,
-        paths=paths,
-        hashes={role: hashlib.sha256(value).hexdigest() for role, value in contents.items()},
-        sizes={role: len(value) for role, value in contents.items()},
-        prematerialization_seconds=0.5,
-        hub_client_version=_TEST_HUB_CLIENT_VERSION,
-    )
-    return materialized, contents
-
-
-@pytest.mark.parametrize(
-    "shadowed_origin",
-    [None, "module", "callable"],
-    ids=("pinned-origins", "shadowed-module", "shadowed-callable"),
-)
-def test_requires_huggingface_hub_module_and_callable_origins(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    shadowed_origin: str | None,
-) -> None:
-    install_root = tmp_path / "site-packages"
-    package_root = install_root / "huggingface_hub"
-    package_root.mkdir(parents=True)
-    module_origin = package_root / "__init__.py"
-    callable_origin = package_root / "file_download.py"
-    module_origin.write_text("", encoding="utf-8")
-    callable_origin.write_text("", encoding="utf-8")
-    shadow_origin = tmp_path / "shadow" / "file_download.py"
-    shadow_origin.parent.mkdir()
-    shadow_origin.write_text("", encoding="utf-8")
-    if shadowed_origin == "module":
-        module_origin = shadow_origin
-    elif shadowed_origin == "callable":
-        callable_origin = shadow_origin
-
-    def fake_download(**kwargs: object) -> str:
-        raise AssertionError("The origin check must not call hf_hub_download.")
-
-    module = SimpleNamespace(__file__=str(module_origin))
-    distribution = SimpleNamespace(
-        version=_TEST_HUB_CLIENT_VERSION,
-        locate_file=lambda relative: install_root / relative,
-    )
-    monkeypatch.setattr(
-        official.importlib_metadata,
-        "distribution",
-        lambda name: distribution,
-    )
-    monkeypatch.setattr(
-        official.inspect,
-        "getsourcefile",
-        lambda function: str(callable_origin),
-    )
-
-    if shadowed_origin is None:
-        assert official._require_huggingface_hub_origins(
-            module=module,
-            hf_hub_download=fake_download,
-        ) == _TEST_HUB_CLIENT_VERSION
-    else:
-        with pytest.raises(RuntimeError, match="must originate from the installed"):
-            official._require_huggingface_hub_origins(
-                module=module,
-                hf_hub_download=fake_download,
-            )
-
-
-def test_snapshot_revision_is_parsed_relative_to_declared_cache_root(
-    tmp_path: Path,
-) -> None:
-    decoy_revision = "0" * 40
-    cache_dir = tmp_path / "snapshots" / decoy_revision / "hub-cache"
-    download_path = (
-        cache_dir
-        / "models--cybershiptrooper--InterpBench"
-        / "snapshots"
-        / official.OFFICIAL_INTERPBENCH_MODEL_REVISION
-        / "3"
-        / "ll_model.pth"
-    )
-
-    assert official._snapshot_revision_from_download_path(
-        download_path,
-        cache_dir=cache_dir,
-    ) == official.OFFICIAL_INTERPBENCH_MODEL_REVISION
-
-
-def test_snapshot_revision_rejects_unexpected_cache_layout(tmp_path: Path) -> None:
-    cache_dir = tmp_path / "hub-cache"
-    download_path = (
-        cache_dir
-        / "decoy"
-        / "snapshots"
-        / official.OFFICIAL_INTERPBENCH_MODEL_REVISION
-        / "ll_model.pth"
-    )
-
-    with pytest.raises(RuntimeError, match="expected repository snapshot root"):
-        official._snapshot_revision_from_download_path(
-            download_path,
-            cache_dir=cache_dir,
-        )
-
-
-def test_prematerializes_exact_pinned_model_revision_before_timing(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    materialized, contents = _materialized_model_fixture(tmp_path)
-    calls: list[dict[str, object]] = []
-
-    def fake_download(**kwargs: object) -> str:
-        calls.append(dict(kwargs))
-        filename = str(kwargs["filename"])
-        role = next(
-            role
-            for role, expected in official.OFFICIAL_INTERPBENCH_MODEL_FILES.items()
-            if expected == filename
-        )
-        return str(materialized.paths[role])
-
-    fake_hub = SimpleNamespace(hf_hub_download=fake_download)
-    real_import_module = official.importlib.import_module
-    monkeypatch.setattr(
-        official.importlib,
-        "import_module",
-        lambda name: fake_hub
-        if name == "huggingface_hub"
-        else real_import_module(name),
-    )
-    monkeypatch.setattr(
-        official,
-        "_require_huggingface_hub_origins",
-        lambda **kwargs: _TEST_HUB_CLIENT_VERSION,
-    )
-    monkeypatch.setattr(
-        official,
-        "OFFICIAL_INTERPBENCH_MODEL_SHA256_BY_CASE",
-        {
-            "3": {
-                role: hashlib.sha256(value).hexdigest()
-                for role, value in contents.items()
-            }
-        },
-    )
-    elapsed = iter((10.0, 10.5))
-    monkeypatch.setattr(official.time, "perf_counter", lambda: next(elapsed))
-
-    observed = official._prematerialize_official_model_artifacts(
-        case_id="3",
-        cache_dir=materialized.cache_dir,
-    )
-
-    assert observed == materialized
-    assert [call["filename"] for call in calls] == list(
-        official.OFFICIAL_INTERPBENCH_MODEL_FILES.values()
-    )
-    assert all(
-        call
-        == {
-            "repo_id": official.OFFICIAL_INTERPBENCH_MODEL_REPOSITORY,
-            "subfolder": "3",
-            "filename": call["filename"],
-            "revision": official.OFFICIAL_INTERPBENCH_MODEL_REVISION,
-            "cache_dir": str(materialized.cache_dir),
-            "force_download": False,
-        }
-        for call in calls
-    )
-    provenance = observed.provenance()
-    assert provenance["declared_revision"] == provenance["resolved_revision"]
-    assert provenance["cache_policy"] == official.OFFICIAL_INTERPBENCH_MODEL_CACHE_POLICY
-    assert provenance["hub_client_version"] == _TEST_HUB_CLIENT_VERSION
-    assert provenance["prematerialization_seconds"] == 0.5
-
-
-def test_timed_model_loader_is_forced_to_pinned_local_cache(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    materialized, _ = _materialized_model_fixture(tmp_path)
-    calls: list[dict[str, object]] = []
-
-    def fake_download(**kwargs: object) -> str:
-        calls.append(dict(kwargs))
-        filename = str(kwargs["filename"])
-        role = next(
-            role
-            for role, expected in official.OFFICIAL_INTERPBENCH_MODEL_FILES.items()
-            if expected == filename
-        )
-        return str(materialized.paths[role])
-
-    loader_module = SimpleNamespace(hf_hub_download=fake_download)
-    monkeypatch.setattr(
-        official.importlib,
-        "import_module",
-        lambda name: loader_module,
-    )
-
-    with official._pinned_timed_hub_access(materialized):
-        timed_download = loader_module.hf_hub_download
-        for filename in official.OFFICIAL_INTERPBENCH_MODEL_FILES.values():
-            timed_download(
-                official.OFFICIAL_INTERPBENCH_MODEL_REPOSITORY,
-                subfolder="3",
-                filename=filename,
-                cache_dir=str(materialized.cache_dir),
-                force_download=False,
-            )
-
-    assert loader_module.hf_hub_download is fake_download
-    assert [call["local_files_only"] for call in calls] == [True, True]
-    assert [call["revision"] for call in calls] == [
-        official.OFFICIAL_INTERPBENCH_MODEL_REVISION,
-        official.OFFICIAL_INTERPBENCH_MODEL_REVISION,
-    ]
-
-
-def test_timed_model_loader_requires_both_declared_files(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    materialized, _ = _materialized_model_fixture(tmp_path)
-    loader_module = SimpleNamespace(
-        hf_hub_download=lambda **kwargs: str(materialized.paths["model"])
-    )
-    monkeypatch.setattr(official.importlib, "import_module", lambda name: loader_module)
-
-    with pytest.raises(RuntimeError, match="did not consume exactly"):
-        with official._pinned_timed_hub_access(materialized):
-            pass
-
-
-def test_rejects_model_artifact_mutation_after_runner(
-    tmp_path: Path,
-) -> None:
-    materialized, _ = _materialized_model_fixture(tmp_path)
-    materialized.paths["model"].write_bytes(b"changed-content")
-
-    with pytest.raises(RuntimeError, match="changed size|changed content"):
-        official._verify_materialized_model_artifacts_unchanged(materialized)
-
-
-def test_requires_exact_process_local_runtime_overlay(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("MI_INTERPBENCH_RUNTIME_OVERLAY", raising=False)
-    with pytest.raises(RuntimeError, match="overlay path is not configured"):
-        official_api.require_official_runtime_overlay()
-
-    overlay_root = tmp_path / "overlay"
-    overlay_root.mkdir()
-    modules: dict[str, object] = {}
-    distributions: dict[str, object] = {}
-    for package_name, version in (
-        official_api.OFFICIAL_INTERPBENCH_RUNTIME_OVERLAY_PACKAGES.items()
-    ):
-        module_path = overlay_root / package_name / "__init__.py"
-        module_path.parent.mkdir()
-        module_path.write_text("", encoding="utf-8")
-        modules[package_name] = SimpleNamespace(__file__=str(module_path))
-        distributions[package_name] = SimpleNamespace(
-            version=version,
-            locate_file=lambda relative, root=overlay_root: root / relative,
-        )
-    monkeypatch.setenv("MI_INTERPBENCH_RUNTIME_OVERLAY", str(overlay_root))
-    monkeypatch.setattr(
-        official_api.importlib,
-        "import_module",
-        lambda package_name: modules[package_name],
-    )
-    monkeypatch.setattr(
-        official_api.importlib_metadata,
-        "distribution",
-        lambda package_name: distributions[package_name],
-    )
-
-    assert official_api.require_official_runtime_overlay() == {
-        "torchtyping": "0.1.5",
-        "typeguard": "2.13.3",
-    }
-
-    monkeypatch.setenv("MI_INTERPBENCH_RUNTIME_OVERLAY", str(tmp_path))
-    with pytest.raises(RuntimeError, match="not imported from the configured overlay"):
-        official_api.require_official_runtime_overlay()
-
-    monkeypatch.setenv("MI_INTERPBENCH_RUNTIME_OVERLAY", str(overlay_root))
-    shadow_path = tmp_path / "site-packages" / "typeguard" / "__init__.py"
-    shadow_path.parent.mkdir(parents=True)
-    shadow_path.write_text("", encoding="utf-8")
-    modules["typeguard"] = SimpleNamespace(__file__=str(shadow_path))
-    with pytest.raises(RuntimeError, match="not imported from the configured overlay"):
-        official_api.require_official_runtime_overlay()
-
-    modules["typeguard"] = SimpleNamespace(
-        __file__=str(overlay_root / "typeguard" / "__init__.py")
-    )
-    distributions["typeguard"].version = "4.5.1"
-    with pytest.raises(RuntimeError, match="expected '2.13.3'"):
-        official_api.require_official_runtime_overlay()
-
-
 @pytest.mark.gpu
 @pytest.mark.requires_data
 @pytest.mark.skipif(
     not torch.cuda.is_available(),
-    reason="Official InterpBench baseline integration requires CUDA.",
+    reason="The InterpBench baseline integration test requires CUDA.",
 )
 @pytest.mark.parametrize(
     ("case_id", "method_id", "runner_class", "config_class", "reported_variant"),
@@ -1403,7 +1153,6 @@ def test_requires_exact_process_local_runtime_overlay(
 )
 def test_pinned_official_runner_smoke_on_real_case(
     tmp_path: Path,
-    official_model_cache: Path,
     case_id: str,
     method_id: str,
     runner_class: str,
@@ -1412,11 +1161,6 @@ def test_pinned_official_runner_smoke_on_real_case(
 ) -> None:
     from circuits_benchmark.utils.get_cases import get_cases
 
-    assert os.environ.get("HF_HUB_OFFLINE") == "1"
-    assert official_api.require_official_runtime_overlay() == {
-        "torchtyping": "0.1.5",
-        "typeguard": "2.13.3",
-    }
     cases = get_cases(indices=[case_id])
     assert len(cases) == 1
     assert cases[0].is_categorical() is (case_id == "37")
@@ -1426,7 +1170,6 @@ def test_pinned_official_runner_smoke_on_real_case(
             tmp_path,
             method_id=method_id,
             output_root=tmp_path / "official-output" / f"case-{case_id}" / method_id,
-            model_cache_dir=official_model_cache,
             data_size=5,
             threshold=0.05 if method_id == "acdc" else None,
             integrated_grad_steps=10,
@@ -1437,7 +1180,7 @@ def test_pinned_official_runner_smoke_on_real_case(
     assert result.runner_class == runner_class
     assert result.runner_config_class == config_class
     assert result.reported_variant == reported_variant
-    assert result.model_loader_class == "InterpBenchModelLoader"
+    assert result.model_loader_class == "StagedInterpBenchModelLoader"
     assert result.device == "cuda:0"
     assert result.cuda_device_name
     if isinstance(result, official.OfficialInterpBenchAttributionResult):
@@ -1446,19 +1189,6 @@ def test_pinned_official_runner_smoke_on_real_case(
         assert result.runtime_seconds >= 0.0
         assert set(result.official_evaluation) == {"nodes", "edges"}
     assert result.method_runtime_seconds >= 0.0
-    assert result.model_artifacts["repository_id"] == (
-        official.OFFICIAL_INTERPBENCH_MODEL_REPOSITORY
+    assert result.to_dict()["official_runner"]["model_source"] == (
+        "staged_interpbench_case_files"
     )
-    assert result.model_artifacts["declared_revision"] == (
-        official.OFFICIAL_INTERPBENCH_MODEL_REVISION
-    )
-    assert result.model_artifacts["resolved_revision"] == (
-        official.OFFICIAL_INTERPBENCH_MODEL_REVISION
-    )
-    assert result.model_artifacts["cache_policy"] == (
-        official.OFFICIAL_INTERPBENCH_MODEL_CACHE_POLICY
-    )
-    assert {
-        role: details["sha256"]
-        for role, details in result.model_artifacts["files"].items()
-    } == official.OFFICIAL_INTERPBENCH_MODEL_SHA256_BY_CASE[case_id]

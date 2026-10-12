@@ -1,23 +1,19 @@
-"""Converting an auto-circuit model graph into PyG data with operator features.
+"""Convert an auto-circuit model graph to PyG data with operator sketch edge features.
 
-Node and edge orderings are made total and deterministic here, because every
-flat score vector downstream indexes against them.
+``CircuitGraphBuilder`` sorts nodes and edges in a fixed order, which defines the edge index of every score.
 """
 
 from __future__ import annotations
 
-import os
-from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Optional, TypeAlias
+from typing import TypeAlias
 
 import torch
-from torch_geometric.data import Data
-
 from auto_circuit.types import DestNode, Edge, PruneScores, SrcNode
 from auto_circuit.utils.patchable_model import PatchableModel
+from torch_geometric.data import Data
 
 from mi.graphs.feature_schema import get_dims
 from mi.graphs.operator_features import (
@@ -28,7 +24,6 @@ from mi.graphs.operator_features import (
     resolve_auto_read_matrix,
     resolve_auto_write_matrix,
 )
-from mi.utils.memory_profile import memory_profile_enabled, profiled_stage, tensor_nbytes
 
 
 class NodeType(IntEnum):
@@ -67,18 +62,18 @@ _DestNodeOrderKey: TypeAlias = tuple[
 _EdgeOrderKey: TypeAlias = tuple[int, tuple[int, ...], int, int]
 
 
-def _optional_int_order_key(value: Optional[int]) -> _OptionalIntOrderKey:
-    """Return a comparison-safe key that distinguishes ``None`` from every integer."""
+def _optional_int_order_key(value: int | None) -> _OptionalIntOrderKey:
+    """Return a sort key that orders ``None`` before every integer."""
     return (0, 0) if value is None else (1, value)
 
 
-def _optional_str_order_key(value: Optional[str]) -> _OptionalStrOrderKey:
-    """Return a comparison-safe key that distinguishes ``None`` from every string."""
+def _optional_str_order_key(value: str | None) -> _OptionalStrOrderKey:
+    """Return a sort key that orders ``None`` before every string."""
     return (0, "") if value is None else (1, value)
 
 
 def _node_order_key(node: SrcNode | DestNode) -> _NodeOrderKey:
-    """Return all base-node dataclass equality fields in a total-order form."""
+    """Return a sort key from all fields that auto-circuit uses to compare nodes."""
     return (
         node.name,
         node.module_name,
@@ -91,12 +86,12 @@ def _node_order_key(node: SrcNode | DestNode) -> _NodeOrderKey:
 
 
 def _src_node_order_key(node: SrcNode) -> _SrcNodeOrderKey:
-    """Return an injective source-node key led by the upstream global source index."""
+    """Return a sort key that orders source nodes by their auto-circuit ``src_idx``."""
     return (node.src_idx, _node_order_key(node))
 
 
 def _dest_node_order_key(node: DestNode) -> _DestNodeOrderKey:
-    """Return an injective destination-node key led by its structural address."""
+    """Return a sort key that orders destination nodes by layer, module name, and head."""
     return (
         node.layer,
         node.module_name,
@@ -110,7 +105,7 @@ def _build_edge_order_key(
     src_nodes: Sequence[SrcNode],
     dest_nodes: Sequence[DestNode],
 ) -> Callable[[Edge], _EdgeOrderKey]:
-    """Return a compact edge key using ranks from canonically ordered node lists."""
+    """Return a sort key that orders edges by destination module, patch index, and node ranks."""
     src_ranks = {node: rank for rank, node in enumerate(src_nodes)}
     dest_ranks = {node: rank for rank, node in enumerate(dest_nodes)}
     dest_module_ranks = {
@@ -132,7 +127,7 @@ def _build_edge_order_key(
 
 
 def get_node_type(node: SrcNode | DestNode) -> NodeType:
-    """Determine the auto-circuit node type from its hook/module name."""
+    """Return the type of an auto-circuit node from its name and module name."""
     name = node.name.lower()
     module = node.module_name.lower()
 
@@ -186,10 +181,10 @@ def format_auto_graph_node_name(node: SrcNode | DestNode) -> str:
 
 @dataclass
 class CircuitGraphData:
-    """PyG-compatible data and metadata for auto-circuit graphs."""
+    """PyG data with the node and edge indices of an auto-circuit graph."""
 
     data: Data
-    node_to_idx: dict[tuple[str, Optional[int]], int]
+    node_to_idx: dict[tuple[str, int | None], int]
     edge_to_idx: dict[Edge, int]
     idx_to_edge: dict[int, Edge]
     src_nodes: list[SrcNode]
@@ -208,77 +203,47 @@ class CircuitGraphData:
     def node_names(self) -> list[str]:
         return [format_auto_graph_node_name(node) for node in self.nodes]
 
-    def get_ground_truth_mask(self) -> Optional[torch.Tensor]:
+    def get_ground_truth_mask(self) -> torch.Tensor | None:
         if hasattr(self.data, "y") and self.data.y is not None:
             return self.data.y
         return None
 
 
 class CircuitGraphBuilder:
-    """Build learned auto-circuit graphs with operator-backed edge features."""
+    """Build PyG graphs of auto-circuit models with operator sketch edge features."""
 
     def __init__(
         self,
         include_seq_edges: bool = True,
-        max_layers: int = 32,
-        max_heads: int = 32,
     ):
-        del max_layers, max_heads
         self.include_seq_edges = include_seq_edges
 
     def build(
         self,
         model: PatchableModel,
-        ground_truth_edges: Optional[set[Edge]] = None,
+        ground_truth_edges: set[Edge] | None = None,
     ) -> CircuitGraphData:
-        src_nodes = sorted(model.srcs, key=_src_node_order_key)
-        dest_nodes = sorted(model.dests, key=_dest_node_order_key)
+        """Build the graph of ``model``, with edge labels from ``ground_truth_edges`` if given."""
 
-        node_to_idx: dict[tuple[str, Optional[int]], int] = {}
-        all_nodes: list[SrcNode | DestNode] = []
-        with profiled_stage("circuit graph index_nodes", model):
-            for node in src_nodes:
-                key = (node.module_name, node.head_idx)
-                if key not in node_to_idx:
-                    node_to_idx[key] = len(all_nodes)
-                    all_nodes.append(node)
-            for node in dest_nodes:
-                key = (node.module_name, node.head_idx)
-                if key not in node_to_idx:
-                    node_to_idx[key] = len(all_nodes)
-                    all_nodes.append(node)
-
-        with profiled_stage(
-            f"circuit graph build_edges nodes={len(all_nodes)}",
+        src_nodes, dest_nodes, node_to_idx, all_nodes = self._index_nodes(model)
+        edges = self._ordered_edges(model, src_nodes, dest_nodes)
+        edge_index, edge_features, edge_to_idx, idx_to_edge = self._build_edges(
             model,
-        ):
-            edge_index, edge_features, edge_to_idx, idx_to_edge = self._build_edges(
-                model,
-                node_to_idx,
-                src_nodes,
-                dest_nodes,
-            )
-        with profiled_stage(
-            f"circuit graph build_node_features nodes={len(all_nodes)}",
-            model,
-        ):
-            node_features = self._build_node_features(all_nodes)
+            node_to_idx,
+            edges,
+        )
+        node_features = self._build_node_features(all_nodes)
 
         y = None
         if ground_truth_edges is not None:
             y = self._build_ground_truth_labels(edge_to_idx, ground_truth_edges)
-
-        with profiled_stage(
-            f"circuit graph pack_data nodes={len(all_nodes)} edges={edge_index.shape[1]}",
-            model,
-        ):
-            data = Data(
-                x=node_features,
-                edge_index=edge_index,
-                edge_attr=edge_features,
-                y=y,
-                num_nodes=len(all_nodes),
-            )
+        data = Data(
+            x=node_features,
+            edge_index=edge_index,
+            edge_attr=edge_features,
+            y=y,
+            num_nodes=len(all_nodes),
+        )
         return CircuitGraphData(
             data=data,
             node_to_idx=node_to_idx,
@@ -289,6 +254,59 @@ class CircuitGraphBuilder:
             nodes=all_nodes,
         )
 
+    @staticmethod
+    def _index_nodes(
+        model: PatchableModel,
+    ) -> tuple[
+        list[SrcNode],
+        list[DestNode],
+        dict[tuple[str, int | None], int],
+        list[SrcNode | DestNode],
+    ]:
+        src_nodes = sorted(model.srcs, key=_src_node_order_key)
+        dest_nodes = sorted(model.dests, key=_dest_node_order_key)
+
+        node_to_idx: dict[tuple[str, int | None], int] = {}
+        all_nodes: list[SrcNode | DestNode] = []
+        for node in src_nodes:
+            key = (node.module_name, node.head_idx)
+            if key not in node_to_idx:
+                node_to_idx[key] = len(all_nodes)
+                all_nodes.append(node)
+        for node in dest_nodes:
+            key = (node.module_name, node.head_idx)
+            if key not in node_to_idx:
+                node_to_idx[key] = len(all_nodes)
+                all_nodes.append(node)
+
+        return src_nodes, dest_nodes, node_to_idx, all_nodes
+
+    @staticmethod
+    def _ordered_edges(
+        model: PatchableModel,
+        src_nodes: Sequence[SrcNode],
+        dest_nodes: Sequence[DestNode],
+    ) -> list[Edge]:
+        edge_order_key = _build_edge_order_key(src_nodes, dest_nodes)
+        return sorted(model.edges, key=edge_order_key)
+
+    @staticmethod
+    def _index_edges(
+        edges: Sequence[Edge],
+        node_to_idx: dict[tuple[str, int | None], int],
+    ) -> tuple[torch.Tensor, dict[Edge, int], dict[int, Edge]]:
+        edge_index = torch.zeros(2, len(edges), dtype=torch.long)
+        edge_to_idx: dict[Edge, int] = {}
+        idx_to_edge: dict[int, Edge] = {}
+        for edge_idx, edge in enumerate(edges):
+            src_key = (edge.src.module_name, edge.src.head_idx)
+            dest_key = (edge.dest.module_name, edge.dest.head_idx)
+            edge_index[0, edge_idx] = node_to_idx[src_key]
+            edge_index[1, edge_idx] = node_to_idx[dest_key]
+            edge_to_idx[edge] = edge_idx
+            idx_to_edge[edge_idx] = edge
+        return edge_index, edge_to_idx, idx_to_edge
+
     def _build_node_features(self, nodes: list[SrcNode | DestNode]) -> torch.Tensor:
         node_dim, _ = get_dims()
         return torch.zeros(len(nodes), node_dim)
@@ -296,117 +314,64 @@ class CircuitGraphBuilder:
     def _build_edges(
         self,
         model: PatchableModel,
-        node_to_idx: dict[tuple[str, Optional[int]], int],
-        src_nodes: Sequence[SrcNode],
-        dest_nodes: Sequence[DestNode],
+        node_to_idx: dict[tuple[str, int | None], int],
+        edges: Sequence[Edge],
     ) -> tuple[torch.Tensor, torch.Tensor, dict[Edge, int], dict[int, Edge]]:
-        edge_order_key = _build_edge_order_key(src_nodes, dest_nodes)
-        with profiled_stage(
-            f"circuit graph sort_edges edges={len(model.edges)}",
-            model,
-        ):
-            edges = sorted(model.edges, key=edge_order_key)
         num_edges = len(edges)
         _, edge_dim = get_dims()
         if edge_dim != OPERATOR_FEATURE_DIM:
             raise ValueError(
-                f"Expected operator edge dim {OPERATOR_FEATURE_DIM}, got {edge_dim}"
+                f"Expected operator edge feature dimension {OPERATOR_FEATURE_DIM}, got {edge_dim}."
             )
 
-        edge_index = torch.zeros(2, num_edges, dtype=torch.long)
+        edge_index, edge_to_idx, idx_to_edge = self._index_edges(edges, node_to_idx)
         edge_features = torch.zeros(num_edges, edge_dim)
-        edge_to_idx: dict[Edge, int] = {}
-        idx_to_edge: dict[int, Edge] = {}
-        write_cache: dict[tuple[str, Optional[int]], torch.Tensor] = {}
-        read_cache: dict[tuple[str, Optional[int]], torch.Tensor] = {}
-        unique_src_nodes: dict[tuple[str, Optional[int]], SrcNode] = {}
-        unique_dest_nodes: dict[tuple[str, Optional[int]], DestNode] = {}
+        write_cache: dict[tuple[str, int | None], torch.Tensor] = {}
+        read_cache: dict[tuple[str, int | None], torch.Tensor] = {}
+        unique_src_nodes: dict[tuple[str, int | None], SrcNode] = {}
+        unique_dest_nodes: dict[tuple[str, int | None], DestNode] = {}
         for edge in edges:
             src_key = (edge.src.module_name, edge.src.head_idx)
             dest_key = (edge.dest.module_name, edge.dest.head_idx)
             unique_src_nodes.setdefault(src_key, edge.src)
             unique_dest_nodes.setdefault(dest_key, edge.dest)
+        for src_key, src_node in unique_src_nodes.items():
+            write_cache[src_key] = resolve_auto_write_matrix(model, src_node)
+        for dest_key, dest_node in unique_dest_nodes.items():
+            read_cache[dest_key] = resolve_auto_read_matrix(model, dest_node)
+        for i, edge in enumerate(edges):
+            src_key = (edge.src.module_name, edge.src.head_idx)
+            dest_key = (edge.dest.module_name, edge.dest.head_idx)
+        write_projection_cache = {
+            src_key: project_write_matrix_for_composed_sketch(write_matrix)
+            for src_key, write_matrix in write_cache.items()
+        }
+        read_projection_cache = {
+            dest_key: project_read_matrix_for_composed_sketch(read_matrix)
+            for dest_key, read_matrix in read_cache.items()
+        }
 
-        with profiled_stage(
-            f"circuit graph resolve_writers unique={len(unique_src_nodes)}",
-            model,
-        ):
-            for src_key, src_node in unique_src_nodes.items():
-                write_cache[src_key] = resolve_auto_write_matrix(model, src_node)
-        _log_matrix_cache_summary("circuit graph writer cache", write_cache)
-
-        with profiled_stage(
-            f"circuit graph resolve_readers unique={len(unique_dest_nodes)}",
-            model,
-        ):
-            for dest_key, dest_node in unique_dest_nodes.items():
-                read_cache[dest_key] = resolve_auto_read_matrix(model, dest_node)
-        _log_matrix_cache_summary("circuit graph reader cache", read_cache)
-
-        edge_shape_counts: Counter[tuple[tuple[int, ...], tuple[int, ...]]] = Counter()
-        with profiled_stage(
-            f"circuit graph index_topology edges={num_edges}",
-            model,
-        ):
-            for i, edge in enumerate(edges):
-                src_key = (edge.src.module_name, edge.src.head_idx)
-                dest_key = (edge.dest.module_name, edge.dest.head_idx)
-                src_idx = node_to_idx[src_key]
-                dest_idx = node_to_idx[dest_key]
-                edge_index[0, i] = src_idx
-                edge_index[1, i] = dest_idx
-                edge_to_idx[edge] = i
-                idx_to_edge[i] = edge
-                if memory_profile_enabled():
-                    edge_shape_counts[
-                        (tuple(write_cache[src_key].shape), tuple(read_cache[dest_key].shape))
-                    ] += 1
-        _log_edge_shape_summary(edge_shape_counts, total_edges=num_edges)
-
-        with profiled_stage(
-            "circuit graph project_operator_sketches "
-            f"writers={len(write_cache)} readers={len(read_cache)}",
-            model,
-        ):
-            write_projection_cache = {
-                src_key: project_write_matrix_for_composed_sketch(write_matrix)
-                for src_key, write_matrix in write_cache.items()
-            }
-            read_projection_cache = {
-                dest_key: project_read_matrix_for_composed_sketch(read_matrix)
-                for dest_key, read_matrix in read_cache.items()
-            }
-
-        chunk_size = _edge_profile_chunk_size(num_edges)
-        num_chunks = max((num_edges + chunk_size - 1) // chunk_size, 1)
-        for chunk_idx, start in enumerate(range(0, num_edges, chunk_size), start=1):
-            stop = min(start + chunk_size, num_edges)
-            with profiled_stage(
-                "circuit graph build_edge_features "
-                f"chunk={chunk_idx}/{num_chunks} edges={start}:{stop}",
-                model,
-            ):
-                features_by_device: dict[
-                    torch.device,
-                    list[tuple[int, torch.Tensor]],
-                ] = {}
-                for i in range(start, stop):
-                    edge = edges[i]
-                    src_key = (edge.src.module_name, edge.src.head_idx)
-                    dest_key = (edge.dest.module_name, edge.dest.head_idx)
-                    feature = build_read_edge_feature_from_projections(
-                        write_projection_cache[src_key],
-                        read_projection_cache[dest_key],
-                    )
-                    features_by_device.setdefault(feature.device, []).append((i, feature))
-                for indexed_features in features_by_device.values():
-                    feature_indices, device_features = zip(*indexed_features, strict=True)
-                    edge_features[
-                        torch.tensor(feature_indices, dtype=torch.long)
-                    ] = torch.stack(device_features, dim=0).to(
-                        device=edge_features.device,
-                        dtype=edge_features.dtype,
-                    )
+        features_by_device: dict[
+            torch.device,
+            list[tuple[int, torch.Tensor]],
+        ] = {}
+        for i in range(num_edges):
+            edge = edges[i]
+            src_key = (edge.src.module_name, edge.src.head_idx)
+            dest_key = (edge.dest.module_name, edge.dest.head_idx)
+            feature = build_read_edge_feature_from_projections(
+                write_projection_cache[src_key],
+                read_projection_cache[dest_key],
+            )
+            features_by_device.setdefault(feature.device, []).append((i, feature))
+        for indexed_features in features_by_device.values():
+            feature_indices, device_features = zip(*indexed_features, strict=True)
+            edge_features[torch.tensor(feature_indices, dtype=torch.long)] = (
+                torch.stack(device_features, dim=0).to(
+                    device=edge_features.device,
+                    dtype=edge_features.dtype,
+                )
+            )
 
         return edge_index, edge_features, edge_to_idx, idx_to_edge
 
@@ -422,42 +387,12 @@ class CircuitGraphBuilder:
         return labels
 
 
-def prune_scores_to_edge_labels(
-    graph_data: CircuitGraphData,
-    prune_scores: PruneScores,
-    threshold: float = 0.5,
-    normalize: bool = True,
-) -> torch.Tensor:
-    """Convert auto-circuit prune scores to flat edge labels."""
-    num_edges = graph_data.num_edges
-    labels = torch.zeros(num_edges)
-
-    if normalize and prune_scores:
-        all_scores = torch.cat([scores.flatten() for scores in prune_scores.values()])
-        min_score = all_scores.min()
-        max_score = all_scores.max()
-        score_range = max_score - min_score
-        if score_range < 1e-8:
-            score_range = 1.0
-
-    for edge, idx in graph_data.edge_to_idx.items():
-        dest_module = edge.dest.module_name
-        if dest_module not in prune_scores:
-            continue
-        score = prune_scores[dest_module][edge.patch_idx].item()
-        if normalize and prune_scores:
-            score = (score - min_score) / score_range
-        labels[idx] = 1.0 if score > threshold else 0.0
-
-    return labels
-
-
 def edge_labels_to_prune_scores(
     model: PatchableModel,
     graph_data: CircuitGraphData,
     edge_labels: torch.Tensor,
 ) -> PruneScores:
-    """Convert flat edge labels back into auto-circuit prune-score tensors."""
+    """Convert a tensor with one value per edge into auto-circuit prune scores."""
     prune_scores: PruneScores = {}
     for dest in model.dests:
         module_name = dest.module_name
@@ -475,59 +410,3 @@ def edge_labels_to_prune_scores(
             prune_scores[dest_module][edge.patch_idx] = edge_labels[idx]
 
     return prune_scores
-
-
-def _edge_profile_chunk_size(num_edges: int) -> int:
-    if num_edges <= 0:
-        return 1
-    if not memory_profile_enabled():
-        return num_edges
-    raw = os.getenv("MI_GRAPH_EDGE_PROFILE_CHUNK", "250000")
-    try:
-        chunk_size = max(int(raw), 1)
-    except ValueError:
-        chunk_size = 250000
-    return min(chunk_size, num_edges)
-
-
-def _format_bytes_as_gib(num_bytes: int) -> str:
-    return f"{num_bytes / (1024 ** 3):.2f}GiB"
-
-
-def _log_matrix_cache_summary(
-    tag: str,
-    cache: dict[tuple[str, Optional[int]], torch.Tensor],
-) -> None:
-    """Log unique matrix-cache residency and top shapes when profiling is enabled."""
-    if not memory_profile_enabled() or not cache:
-        return
-    total_bytes = sum(tensor_nbytes(tensor) for tensor in cache.values())
-    shape_counts = Counter(tuple(tensor.shape) for tensor in cache.values())
-    top_shapes = ", ".join(
-        f"{shape}:{count}"
-        for shape, count in shape_counts.most_common(6)
-    )
-    print(
-        f"[graph-build] {tag}: entries={len(cache)} total={_format_bytes_as_gib(total_bytes)} "
-        f"top_shapes={top_shapes}",
-        flush=True,
-    )
-
-
-def _log_edge_shape_summary(
-    edge_shape_counts: Counter[tuple[tuple[int, ...], tuple[int, ...]]],
-    *,
-    total_edges: int,
-) -> None:
-    """Log the dominant writer/read shape groups for edge features."""
-    if not memory_profile_enabled() or not edge_shape_counts:
-        return
-    top_groups = ", ".join(
-        f"{write_shape}->{read_shape}:{count}"
-        for (write_shape, read_shape), count in edge_shape_counts.most_common(8)
-    )
-    print(
-        f"[graph-build] circuit graph edge-shape-groups: total_edges={total_edges} "
-        f"unique_groups={len(edge_shape_counts)} top_groups={top_groups}",
-        flush=True,
-    )

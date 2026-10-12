@@ -1,86 +1,67 @@
 # Can Graph Learning Learn Circuits?
 
-This is the official repository for the paper *Can Graph Learning Learn Circuits?* ([arXiv:2608.08536](https://arxiv.org/abs/2608.08536)).
+Code and results for *Can Graph Learning Learn Circuits?* ([arXiv:2608.08536](https://arxiv.org/abs/2608.08536)).
+The paper compares 46 configurations of Graph Circuit Learning (GCL) with EAP, EAP-IG, ACDC, PGExplainer, and Subnetwork Probing.
+The cases come from InterpBench and from additional models derived from TracrBench, which this repository calls AdditionalTracrBench.
+Grouped 5-fold cross-validation uses 25 cases, and the test set has 16 held-out cases.
 
-## Contents
+## Results
 
-- [`src/mi/`](src/mi/) contains data loading, graph construction, model backends, training, and evaluation code.
-- [`scripts/`](scripts/) contains commands for setup, experiments, evaluation, and tests.
-- [`scripts/line_graph/`](scripts/line_graph/) contains feature-store, training, and evaluation commands.
-- [`config/`](config/) contains experiment, cluster, and data-split configuration files.
-- [`data/`](data/) contains the bundled AdditionalTracrBench case artifacts.
-- [`tests/`](tests/) contains the test suite.
-- [`submodules/`](submodules/) contains pinned external research repositories.
-
-## Installation
+[`results/heldout.json`](results/heldout.json) contains the held-out results reported in the paper and the settings selected on validation data.
+After [setup](#setup), generate the table rows and figure data with:
 
 ```bash
-git submodule update --init --recursive  # a git checkout
-python scripts/fetch_submodules.py       # an extracted archive
+PYTHONPATH=src python -m scripts.export_log_tables \
+  --results results/heldout.json --output results/tables
 ```
 
+For edge ROC curves over all circuits, pass a file of the same form whose summaries come from evaluations made with `--edge-roc all-circuits`, as described in [`scripts/README.md`](scripts/README.md#circuit-evaluation).
+
+## Setup
+
+Run the experiments on Linux with an NVIDIA GPU:
+
 ```bash
+git -c url.https://github.com/.insteadOf=git@github.com: submodule update --init --recursive
 conda env create -f environment.yml
 conda activate mi
-```
-
-```bash
-pip install torch_scatter==2.1.2+pt25cu124 torch_sparse==0.6.18+pt25cu124 \
+python -m pip install torch_scatter==2.1.2+pt25cu124 torch_sparse==0.6.18+pt25cu124 \
   -f https://data.pyg.org/whl/torch-2.5.1+cu124.html
+python -m pip install --no-deps --require-hashes \
+  --target "$CONDA_PREFIX/interpbench-overlay" \
+  -r requirements/official-interpbench-runtime-overlay.txt
+export PYTHONPATH="$PWD/src:$CONDA_PREFIX/interpbench-overlay:$PWD/submodules/acdc:$PWD/submodules/auto-circuit:$PWD/submodules/iit:$PWD/submodules/mib/EAP-IG/src:$PWD/submodules/mib:$PWD/submodules/interpbench:$PWD/submodules/tracr:$PWD"
 ```
 
-## Storage
+The second `pip install` command installs the TorchTyping and Typeguard versions required by the InterpBench baseline scripts.
+These scripts need one visible CUDA device.
+The Git submodules pin InterpBench, MIB, and the other upstream code to the revisions used in the paper.
 
-Set these environment variables before running:
+Set these environment variables to choose where experiments read and write files:
 
-| Variable | Purpose |
+| Variable | Contents |
 |---|---|
-| `MI_DATA_ROOT` | Input data and cached features |
-| `MI_OUTPUT_ROOT` | Checkpoints, metrics, and results |
-| `MI_CACHE_ROOT` | Downloaded models and datasets |
-| `MI_SCRATCH_ROOT` | Temporary files and compiler caches |
+| `MI_DATA_ROOT` | Benchmark models and inputs. |
+| `MI_RESULT_ROOT` | Completed results and checkpoints. |
+| `MI_OUTPUT_ROOT` | Working outputs. |
+| `MI_CACHE_ROOT` | Feature caches. |
+| `HF_HOME` | Hugging Face cache. |
+| `TMPDIR` | Temporary files. |
 
-## Reproducing the reported results
+[`scripts/README.md`](scripts/README.md) lists the commands for data preparation, training, and evaluation.
 
-Full reproduction runs on a SLURM cluster in four steps.
-Copy and configure `config/cluster_profile.example.json`, then pass it to the cluster commands with `--cluster-profile`.
-
-**1. Build the feature store.**
-Check cached feature coverage, then build the missing features.
+## Development
 
 ```bash
-python -u scripts/line_graph/preflight_line_graph_feature_bank.py --help
-python -u scripts/line_graph/orchestrate_interpbench_feature_bank.py --help
+python -m pytest
+uvx ruff check --select E9,F,I src scripts config tests
+uvx ruff format src scripts config tests
+uv tool run radon cc src scripts config -s
+uv tool run radon mi src scripts config -s
 ```
 
-**2. Run the hyperparameter search.**
-Search the development cases for the configurations to retrain.
-
-```bash
-python -u scripts/line_graph/run_log_workflow.py hpo \
-  --cluster-profile <cluster-profile.json> \
-  --run-id <run-id> \
-  --concurrency <max-parallel-tasks>
-```
-
-Without `--submit`, this command prints the jobs without submitting them.
-
-**3. Retrain and evaluate.**
-Retrain the selected configurations with five seeds and evaluate them on 16 held-out cases.
-
-```bash
-python -u scripts/line_graph/run_log_workflow.py post-hpo \
-  --hpo-completion <path-written-by-step-2> \
-  --cluster-profile <cluster-profile.json> \
-  --output-root <where-results-go>
-```
-
-**4. Collect results.**
-Collect the five-seed results into one summary.
-
-```bash
-python -u scripts/line_graph/aggregate_log_post_hpo.py --help
-```
+To include the tests that read benchmark data from `MI_DATA_ROOT`, run `CUDA_VISIBLE_DEVICES=0 python -m pytest -m ""`.
+The GPU tests need two visible GPUs and run with `python -m pytest tests/mi/graphs tests/mi/importance -m gpu`.
 
 ## Citation
 

@@ -1,28 +1,3 @@
-# Conda environment for the learned circuit-discovery experiments on
-# InterpBench.
-#
-# Usage:
-#   conda env create -f environment.yml
-#   conda activate mi
-#
-# Fetch the dependency submodules after creating the environment. They are git
-# pointers, not copies, so a source archive does not contain them:
-#   git submodule update --init --recursive
-#
-#   # PyG C++ extensions
-#   # Required for the DAGformer backend: torch_scatter, torch_sparse
-#   # Commonly useful extras: pyg_lib, torch_cluster, torch_spline_conv
-#   pip install torch_scatter==2.1.2+pt25cu124 torch_sparse==0.6.18+pt25cu124 \
-#     -f https://data.pyg.org/whl/torch-2.5.1+cu124.html
-#   # Optional full PyG extension set:
-#   # pip install pyg_lib torch_cluster torch_spline_conv \
-#   #   -f https://data.pyg.org/whl/torch-2.5.1+cu124.html
-#
-# Import path: source scripts/cluster_env.sh from the repository root. It
-# activates this environment and puts src/, the repository root, and the
-# directly imported submodules on PYTHONPATH: acdc, auto-circuit, iit,
-# mib-circuit-track with its EAP-IG/src, interpbench, and tracr.
-
 name: mi
 channels:
   - conda-forge
@@ -32,18 +7,18 @@ dependencies:
   - graphviz
   - pygraphviz
   - pip:
-      # Core ML — pinned to match mib-circuit-track/environment.yml
+      # PyTorch and model dependencies
       - torch==2.5.1
       - transformers==4.46.3
       - transformer-lens==2.9.1
       - accelerate==1.1.1
 
-      # HuggingFace ecosystem
+      # Hugging Face dependencies
       - datasets
       - tokenizers
       - huggingface-hub==0.26.3
 
-      # MIB dependencies (versions from mib-circuit-track/environment.yml)
+      # Benchmark dependencies
       - beartype
       - better-abc
       - cmapy==0.6.6
@@ -62,37 +37,23 @@ dependencies:
       - sentencepiece
       - wandb
 
-      # PyTorch Geometric (GNN models)
+      # PyTorch Geometric
       - torch-geometric==2.6.1
 
-      # auto-circuit / tracr / InterpBench dependencies
-      - argparse-dataclass
-      - dataframe-image
-      - hydra-core
-      - icecream
+      # auto-circuit, Tracr, and InterpBench dependencies
       - joblib
-      - jsonpickle
-      - kaleido==0.2.1
-      - mlcroissant
       - pillow
       - plotly
       - scikit-learn
-      - seaborn
-      - torchvision==0.20.1
       - tqdm
       - typer
       - blobfile
       - cloudpickle
       - ordered-set
-      - word2word
       - chex
-      # JAX 0.11 removes jax.core.DropVar, which the Tracr-compatible Haiku release still imports.
-      # This pair also preserves evosax 0.2.0's JAX >=0.5 and Flax >=0.10 requirements.
+      # The Haiku release that Tracr supports imports jax.core.DropVar, which JAX 0.11 removes.
       - dm-haiku==0.0.16
-      - jax[cuda13]==0.10.2
-      - evosax==0.2.0
+      - jax==0.10.2
 
       # Testing
       - pytest
-      - pytest-cov
-      - pytest-mock

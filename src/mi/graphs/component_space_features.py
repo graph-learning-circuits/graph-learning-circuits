@@ -1,25 +1,21 @@
-"""Activations and gradients in each component's own space, not the residual's.
+"""Activations and gradients of each component graph node.
 
-Reading every node at residual width discards the distinction between what a
-component writes and what its reader consumes, which is exactly what the
-edge-lift needs.
-So each endpoint is read at its native hook: ``attn.hook_z`` for attention
-writers, ``attn.hook_q``, ``attn.hook_k``, and ``attn.hook_v`` for attention
-readers, ``mlp.hook_post`` and ``mlp.hook_pre`` for MLPs.
-The input boundary and the output logit gradient both live in vocabulary
-space.
+Attention writers use hook_z, and readers use hook_q, hook_k, and hook_v.
+MLP writers and readers use hook_post and hook_pre.
+The input node uses coefficients over the stacked token and position embeddings.
+The output node uses logits.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any, Callable, TypeAlias
+from typing import TYPE_CHECKING, Any, TypeAlias
 
 import torch
-from torch import Tensor
-
 from eap.utils import tokenize_plus
+from torch import Tensor
 
 from mi.graphs.from_auto_circuit import CircuitGraphData
 from mi.graphs.operator_features import resolve_auto_write_matrix
@@ -42,14 +38,14 @@ _DST_SUFFIX_TO_HOOK: dict[str, str] = {
 
 @dataclass(frozen=True)
 class DenseComponentNodeState:
-    """Dense per-position component state for one node."""
+    """Dense state of one node with shape ``[batch, position, feature_dim]``."""
 
     values: Tensor
 
 
 @dataclass(frozen=True)
 class TokenPositionSourceState:
-    """Exact sparse input-boundary state without dense one-hot materialization."""
+    """Input node state stored as token indices instead of dense one-hot coefficients."""
 
     token_ids: Tensor
     attention_mask: Tensor
@@ -68,7 +64,7 @@ def logit_diff(
     *,
     loss: bool,
 ) -> Tensor:
-    """Lazily dispatch to the MIB metric while keeping it injectable."""
+    """Call the ``logit_diff`` metric from MIB."""
     from MIB_circuit_track.metrics import logit_diff as _logit_diff
 
     return _logit_diff(clean_logits, corrupt_logits, input_lengths, labels, loss=loss)
@@ -84,15 +80,11 @@ def _mib_logit_diff_loss(
 
 @dataclass
 class ComponentEdgeFeatures:
-    """Per-node activations and gradients, keeping the position axis intact.
+    """Clean activations, corrupted activations, and gradients of each graph node.
 
-    Every list is indexed by PyG node index, from ``graph_data.node_to_idx``.
-    Ordinary nodes hold dense ``[batch, position, feature_dim]`` tensors in
-    each of the clean, corrupt, and gradient roles.
-    The input boundary is the exception: its clean and corrupt states are
-    sparse token-position coefficients, since a dense one-hot over the
-    vocabulary would be far larger and carry no more information.
-    Its gradient is dense in that same coefficient space.
+    The lists use the node indices of ``graph_data.node_to_idx``.
+    The input node stores its activations as token indices and its gradients as dense coefficients.
+    Other nodes store dense tensors of shape ``[batch, position, feature_dim]``.
     """
 
     clean_by_node: list[ComponentNodeState | None]
@@ -102,7 +94,7 @@ class ComponentEdgeFeatures:
 
 
 def _prepare_batch(model, batch: Any, device: torch.device):
-    """Normalize supported batch formats to token tensors."""
+    """Return the clean tokens, corrupted tokens, attention mask, and batch size of a batch."""
     if isinstance(batch, (tuple, list)):
         clean, corrupted = batch[0], batch[1]
     else:
@@ -133,8 +125,8 @@ def _prepare_batch(model, batch: Any, device: torch.device):
         attention_mask = attention_mask.unsqueeze(0)
     if clean_tokens.ndim != 2 or corrupt_tokens.ndim != 2 or attention_mask.ndim != 2:
         raise ValueError(
-            "Expected token and attention-mask tensors with shape [batch, position] "
-            f"after normalization, got clean={tuple(clean_tokens.shape)}, "
+            "Expected token and attention mask tensors of shape [batch, position], "
+            f"got clean={tuple(clean_tokens.shape)}, "
             f"corrupt={tuple(corrupt_tokens.shape)}, mask={tuple(attention_mask.shape)}."
         )
 
@@ -148,7 +140,7 @@ def _input_boundary_features(
     vocab_size: int,
     pos_size: int = 0,
 ) -> TokenPositionSourceState:
-    """Return exact sparse input-boundary coefficients for ``embed || pos``."""
+    """Return the input node state for the stacked token and position embeddings."""
     return TokenPositionSourceState(
         token_ids=tokens.detach().to(device="cpu", dtype=torch.long),
         attention_mask=attention_mask.detach().to(device="cpu", dtype=torch.long),
@@ -158,7 +150,7 @@ def _input_boundary_features(
 
 
 def _component_hook_name(module_name: str, suffix_to_hook: dict[str, str]) -> str:
-    """Resolve one auto-circuit module name to its component-space hook."""
+    """Return the hook that holds the component activations of an auto-circuit module."""
     module_parts = module_name.split(".")
     if len(module_parts) < 3:
         raise ValueError(f"Unsupported component module name {module_name!r}.")
@@ -175,9 +167,13 @@ def _align_logits_to_targets(
     attention_mask: Tensor,
     targets: Tensor | list[Tensor],
 ) -> Tensor:
-    """Align model outputs to benchmark target shapes."""
+    """Select the logits that match the shape of the answer targets."""
     if isinstance(targets, Tensor):
-        if logits.ndim >= 3 and targets.ndim >= 2 and targets.shape[1] == logits.shape[1] - 1:
+        if (
+            logits.ndim >= 3
+            and targets.ndim >= 2
+            and targets.shape[1] == logits.shape[1] - 1
+        ):
             return logits[:, 1:]
         if logits.ndim >= 3:
             input_lengths = (attention_mask.sum(dim=1) - 1).to(device=logits.device)
@@ -196,7 +192,13 @@ def _align_logits_to_targets(
 
 
 def _answer_diff_loss(logits: Tensor, attention_mask: Tensor, batch: Any) -> Tensor:
-    """Batch-mean answer-difference loss used for gradient extraction."""
+    """Return the loss that ``extract_component_features`` differentiates.
+
+    For batches with ``answers`` and ``wrong_answers``, the loss is the batch mean
+    KL divergence to the answer targets if the answers are integers, and the mean
+    L1 loss otherwise. For other batches, the loss is the logit difference loss
+    from MIB.
+    """
     if hasattr(batch, "answers") and hasattr(batch, "wrong_answers"):
         answers = batch.answers
         aligned_logits = _align_logits_to_targets(logits, attention_mask, answers)
@@ -206,10 +208,12 @@ def _answer_diff_loss(logits: Tensor, attention_mask: Tensor, batch: Any) -> Ten
             if squeezed.shape == aligned_logits.shape:
                 answer_targets = squeezed.to(dtype=logits.dtype)
             else:
+                valid_targets = squeezed.ne(-100)
                 answer_targets = torch.nn.functional.one_hot(
-                    squeezed,
+                    squeezed.masked_fill(~valid_targets, 0),
                     num_classes=aligned_logits.shape[-1],
                 ).to(dtype=logits.dtype)
+                answer_targets = answer_targets * valid_targets.unsqueeze(dim=-1)
             log_probs = torch.nn.functional.log_softmax(aligned_logits, dim=-1)
             return torch.nn.functional.kl_div(
                 log_probs,
@@ -217,15 +221,24 @@ def _answer_diff_loss(logits: Tensor, attention_mask: Tensor, batch: Any) -> Ten
                 reduction="batchmean",
                 log_target=False,
             )
-        if isinstance(answers, list) and answers and not torch.is_floating_point(answers[0]):
+        if (
+            isinstance(answers, list)
+            and answers
+            and not torch.is_floating_point(answers[0])
+        ):
             indexed_answers = [
-                answer.to(device=logits.device, dtype=torch.long)
-                for answer in answers
+                answer.to(device=logits.device, dtype=torch.long) for answer in answers
             ]
+            squeezed_answers = torch.stack(
+                [answer.squeeze(dim=-1) for answer in indexed_answers],
+                dim=0,
+            )
+            valid_targets = squeezed_answers.ne(-100)
             answer_targets = torch.nn.functional.one_hot(
-                torch.stack([answer.squeeze(dim=-1) for answer in indexed_answers], dim=0),
+                squeezed_answers.masked_fill(~valid_targets, 0),
                 num_classes=aligned_logits.shape[-1],
             ).to(dtype=logits.dtype)
+            answer_targets = answer_targets * valid_targets.unsqueeze(dim=-1)
             log_probs = torch.nn.functional.log_softmax(aligned_logits, dim=-1)
             return torch.nn.functional.kl_div(
                 log_probs,
@@ -238,7 +251,10 @@ def _answer_diff_loss(logits: Tensor, attention_mask: Tensor, batch: Any) -> Ten
             answer_targets = answers.to(device=logits.device, dtype=logits.dtype)
         else:
             answer_targets = torch.stack(
-                [answer.to(device=logits.device, dtype=logits.dtype) for answer in answers],
+                [
+                    answer.to(device=logits.device, dtype=logits.dtype)
+                    for answer in answers
+                ],
                 dim=0,
             )
         return torch.nn.functional.l1_loss(aligned_logits, answer_targets)
@@ -255,17 +271,15 @@ def _unpack_hook_tensor(
     node_idx: int,
     out: list[DenseComponentNodeState | None],
     head_idx: int | None = None,
-    attention_mask: Tensor | None = None,
 ) -> None:
-    """Preserve the full position axis and scatter by graph node index."""
+    """Store a hook tensor on CPU as the state of node ``node_idx``."""
     del hook
-    del attention_mask
     unpacked = tensor.detach().to(dtype=torch.float32)
     if unpacked.ndim == 4:
         if head_idx is None:
             raise ValueError(
-                "Head-indexed component tensors require head_idx to be specified; "
-                f"got shape {tuple(unpacked.shape)} for node {node_idx}."
+                "Expected head_idx for a tensor with a head axis and shape "
+                f"{tuple(unpacked.shape)} at node {node_idx}."
             )
         unpacked = unpacked[:, :, head_idx, :]
     elif unpacked.ndim == 3:
@@ -274,8 +288,8 @@ def _unpack_hook_tensor(
         unpacked = unpacked.unsqueeze(1)
     else:
         raise ValueError(
-            "Unsupported component tensor rank for raw extraction: "
-            f"shape {tuple(unpacked.shape)}."
+            "Expected a component tensor with 2, 3, or 4 dimensions, "
+            f"got shape {tuple(unpacked.shape)}."
         )
     out[node_idx] = DenseComponentNodeState(values=unpacked.to(device="cpu"))
 
@@ -288,32 +302,32 @@ def _unpack_input_boundary_grad(
     out: list[DenseComponentNodeState | None],
     write_matrix: Tensor,
 ) -> None:
-    """Project residual-stream input gradients into token-position coefficient space."""
+    """Project residual stream gradients at the input onto the embedding coefficients."""
     del hook
     unpacked = tensor.detach().to(dtype=torch.float32)
     if unpacked.ndim == 2:
         unpacked = unpacked.unsqueeze(1)
     if unpacked.ndim != 3:
         raise ValueError(
-            "Input-boundary gradients require shape [batch, position, residual_dim], "
+            "Expected input gradients of shape [batch, position, residual_dim], "
             f"got {tuple(unpacked.shape)}."
         )
     projection = write_matrix.detach().to(device=unpacked.device, dtype=unpacked.dtype)
     if int(unpacked.shape[-1]) != int(projection.shape[1]):
         raise ValueError(
-            "Input-boundary gradient width does not match the input write matrix: "
-            f"gradient={int(unpacked.shape[-1])} write={tuple(projection.shape)}."
+            f"Input gradient width {int(unpacked.shape[-1])} does not match the "
+            f"writer matrix shape {tuple(projection.shape)}."
         )
     values = torch.einsum("bps,ds->bpd", unpacked, projection)
     out[node_idx] = DenseComponentNodeState(values=values.to(device="cpu"))
 
 
 def extract_component_features(
-    patch_model: "PatchableModel",
+    patch_model: PatchableModel,
     graph_data: CircuitGraphData,
     batch,
 ) -> ComponentEdgeFeatures:
-    """Extract one batch of component-space source activations and gradients."""
+    """Extract the clean activations, corrupted activations, and gradients of one batch."""
     model = patch_model.wrapped_model
     device = next(model.parameters()).device
     d_vocab = int(model.cfg.d_vocab)
@@ -330,7 +344,9 @@ def extract_component_features(
     input_write_matrix: Tensor | None = None
     output_node_idx: int | None = None
 
-    clean_tokens, corrupt_tokens, attention_mask, _ = _prepare_batch(model, batch, device)
+    clean_tokens, corrupt_tokens, attention_mask, _ = _prepare_batch(
+        model, batch, device
+    )
 
     for node in graph_data.src_nodes:
         node_idx = graph_data.node_to_idx[(node.module_name, node.head_idx)]
@@ -348,7 +364,6 @@ def extract_component_features(
                     node_idx=node_idx,
                     out=clean_by_node,
                     head_idx=node.head_idx,
-                    attention_mask=attention_mask,
                 ),
             )
         )
@@ -360,7 +375,6 @@ def extract_component_features(
                     node_idx=node_idx,
                     out=corrupt_by_node,
                     head_idx=node.head_idx,
-                    attention_mask=attention_mask,
                 ),
             )
         )
@@ -372,7 +386,6 @@ def extract_component_features(
                     node_idx=node_idx,
                     out=grad_by_node,
                     head_idx=node.head_idx,
-                    attention_mask=attention_mask,
                 ),
             )
         )
@@ -392,7 +405,6 @@ def extract_component_features(
                     node_idx=node_idx,
                     out=clean_by_node,
                     head_idx=node.head_idx,
-                    attention_mask=attention_mask,
                 ),
             )
         )
@@ -404,7 +416,6 @@ def extract_component_features(
                     node_idx=node_idx,
                     out=corrupt_by_node,
                     head_idx=node.head_idx,
-                    attention_mask=attention_mask,
                 ),
             )
         )
@@ -416,7 +427,6 @@ def extract_component_features(
                     node_idx=node_idx,
                     out=grad_by_node,
                     head_idx=node.head_idx,
-                    attention_mask=attention_mask,
                 ),
             )
         )
@@ -451,22 +461,24 @@ def extract_component_features(
 
     with torch.inference_mode():
         with model.hooks(fwd_hooks=fwd_clean_hooks):
-            clean_probe_logits = patch_model(clean_tokens, attention_mask=attention_mask)
+            clean_probe_logits = patch_model(
+                clean_tokens, attention_mask=attention_mask
+            )
         with model.hooks(fwd_hooks=fwd_corrupt_hooks):
-            corrupt_probe_logits = patch_model(corrupt_tokens, attention_mask=attention_mask)
+            corrupt_probe_logits = patch_model(
+                corrupt_tokens, attention_mask=attention_mask
+            )
 
     if output_node_idx is not None:
         _unpack_hook_tensor(
             clean_probe_logits,
             node_idx=output_node_idx,
             out=clean_by_node,
-            attention_mask=attention_mask,
         )
         _unpack_hook_tensor(
             corrupt_probe_logits,
             node_idx=output_node_idx,
             out=corrupt_by_node,
-            attention_mask=attention_mask,
         )
 
     patch_model.zero_grad(set_to_none=True)
@@ -481,7 +493,6 @@ def extract_component_features(
             clean_logits.grad,
             node_idx=output_node_idx,
             out=grad_by_node,
-            attention_mask=attention_mask,
         )
 
     return ComponentEdgeFeatures(
@@ -490,12 +501,3 @@ def extract_component_features(
         grad_by_node=grad_by_node,
         position_mask=attention_mask.detach().to(device="cpu", dtype=torch.bool),
     )
-
-
-__all__ = [
-    "ComponentEdgeFeatures",
-    "ComponentNodeState",
-    "DenseComponentNodeState",
-    "TokenPositionSourceState",
-    "extract_component_features",
-]

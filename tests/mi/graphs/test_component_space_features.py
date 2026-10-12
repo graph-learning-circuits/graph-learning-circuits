@@ -70,7 +70,8 @@ class TestInputBoundaryFeatures:
 
 
 class TestAnswerDiffLoss:
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for device-mismatch test")
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
     def test_align_logits_moves_attention_lengths_to_logits_device(self) -> None:
         logits = torch.tensor(
             [[[0.0, 1.0, 2.0], [0.0, 3.0, 4.0]]],
@@ -104,11 +105,39 @@ class TestAnswerDiffLoss:
 
         expected = torch.nn.functional.kl_div(
             torch.nn.functional.log_softmax(aligned_logits, dim=-1),
-            torch.nn.functional.one_hot(batch.answers.squeeze(dim=-1), num_classes=3).float(),
+            torch.nn.functional.one_hot(
+                batch.answers.squeeze(dim=-1), num_classes=3
+            ).float(),
             reduction="batchmean",
             log_target=False,
         )
         assert torch.isclose(result, expected)
+
+    def test_prompt_batch_categorical_targets_ignore_direct_program_padding(
+        self,
+    ) -> None:
+        logits = torch.tensor(
+            [[[0.0, 0.0, 0.0], [0.0, 1.0, 3.0], [2.0, 1.0, 0.0]]],
+            dtype=torch.float32,
+        )
+        changed_padding_logits = logits.clone()
+        changed_padding_logits[0, 2] = torch.tensor([100.0, -100.0, 50.0])
+        attention_mask = torch.ones(1, 3, dtype=torch.long)
+        batch = SimpleNamespace(
+            answers=torch.tensor([[[2], [-100]]], dtype=torch.long),
+            wrong_answers=torch.tensor([[[1], [-100]]], dtype=torch.long),
+        )
+
+        result = _answer_diff_loss(logits, attention_mask, batch)
+        changed_result = _answer_diff_loss(
+            changed_padding_logits,
+            attention_mask,
+            batch,
+        )
+        expected = -torch.nn.functional.log_softmax(logits[0, 1], dim=-1)[2]
+
+        assert torch.isclose(result, expected)
+        assert torch.isclose(changed_result, expected)
 
     def test_prompt_batch_regression_targets_use_l1(self) -> None:
         logits = torch.tensor(
@@ -189,7 +218,7 @@ class TestUnpackHookTensor:
         )
         assert out[0].values.device.type == "cpu"
 
-    def test_unpack_hook_tensor_does_not_zero_masked_positions(self) -> None:
+    def test_unpack_hook_tensor_preserves_all_positions(self) -> None:
         tensor = torch.tensor([[[1.0, 2.0], [3.0, 4.0]]], dtype=torch.float32)
         out = [None]
 
@@ -197,7 +226,6 @@ class TestUnpackHookTensor:
             tensor,
             node_idx=0,
             out=out,
-            attention_mask=torch.tensor([[1, 0]], dtype=torch.long),
         )
 
         assert isinstance(out[0], DenseComponentNodeState)
@@ -293,8 +321,12 @@ class _MockPatchModel:
 @pytest.fixture
 def batch_factory():
     def make(batch_size: int = 2, seq_len: int = 3):
-        clean = torch.tensor([[0, 1, 1], [2, 2, 0]], dtype=torch.long)[:batch_size, :seq_len]
-        corrupt = torch.tensor([[1, 1, 1], [0, 0, 2]], dtype=torch.long)[:batch_size, :seq_len]
+        clean = torch.tensor([[0, 1, 1], [2, 2, 0]], dtype=torch.long)[
+            :batch_size, :seq_len
+        ]
+        corrupt = torch.tensor([[1, 1, 1], [0, 0, 2]], dtype=torch.long)[
+            :batch_size, :seq_len
+        ]
         labels = torch.tensor([[1, 0], [2, 1]], dtype=torch.long)[:batch_size]
         return clean, corrupt, labels
 
@@ -328,7 +360,9 @@ def _graph_data_with_attn_and_boundaries() -> CircuitGraphData:
         (attn_dest.module_name, attn_dest.head_idx): 2,
         (unembed_dest.module_name, unembed_dest.head_idx): 3,
     }
-    data = Data(edge_index=torch.tensor([[0, 1], [2, 3]], dtype=torch.long), num_nodes=4)
+    data = Data(
+        edge_index=torch.tensor([[0, 1], [2, 3]], dtype=torch.long), num_nodes=4
+    )
     return CircuitGraphData(
         data=data,
         node_to_idx=node_to_idx,
@@ -370,8 +404,12 @@ class TestExtractComponentFeatures:
         monkeypatch,
         batch_factory,
     ) -> None:
-        monkeypatch.setattr(csf, "_answer_diff_loss", lambda logits, attention_mask, batch: logits.sum())
-        monkeypatch.setattr(csf, "resolve_auto_write_matrix", lambda patch_model, node: torch.eye(4))
+        monkeypatch.setattr(
+            csf, "_answer_diff_loss", lambda logits, attention_mask, batch: logits.sum()
+        )
+        monkeypatch.setattr(
+            csf, "resolve_auto_write_matrix", lambda patch_model, node: torch.eye(4)
+        )
 
         clean_z = torch.full((2, 3, 1, 2), 3.0)
         corrupt_z = torch.full((2, 3, 1, 2), 7.0)
@@ -423,12 +461,24 @@ class TestExtractComponentFeatures:
         assert isinstance(result.clean_by_node[3], DenseComponentNodeState)
         assert isinstance(result.corrupt_by_node[3], DenseComponentNodeState)
         assert isinstance(result.grad_by_node[3], DenseComponentNodeState)
-        assert torch.allclose(result.grad_by_node[0].values, torch.full((2, 3, 4), 23.0))
-        assert torch.allclose(result.clean_by_node[1].values, torch.full((2, 3, 2), 3.0))
-        assert torch.allclose(result.corrupt_by_node[1].values, torch.full((2, 3, 2), 7.0))
-        assert torch.allclose(result.grad_by_node[1].values, torch.full((2, 3, 2), 19.0))
-        assert torch.allclose(result.clean_by_node[2].values, torch.full((2, 3, 2), 13.0))
-        assert torch.allclose(result.corrupt_by_node[2].values, torch.full((2, 3, 2), 17.0))
+        assert torch.allclose(
+            result.grad_by_node[0].values, torch.full((2, 3, 4), 23.0)
+        )
+        assert torch.allclose(
+            result.clean_by_node[1].values, torch.full((2, 3, 2), 3.0)
+        )
+        assert torch.allclose(
+            result.corrupt_by_node[1].values, torch.full((2, 3, 2), 7.0)
+        )
+        assert torch.allclose(
+            result.grad_by_node[1].values, torch.full((2, 3, 2), 19.0)
+        )
+        assert torch.allclose(
+            result.clean_by_node[2].values, torch.full((2, 3, 2), 13.0)
+        )
+        assert torch.allclose(
+            result.corrupt_by_node[2].values, torch.full((2, 3, 2), 17.0)
+        )
         assert torch.allclose(result.grad_by_node[2].values, torch.full((2, 3, 2), 5.0))
         assert torch.allclose(result.clean_by_node[3].values, torch.zeros(2, 3, 4))
         assert torch.allclose(result.corrupt_by_node[3].values, torch.zeros(2, 3, 4))

@@ -1,7 +1,6 @@
-from torch.utils.data import Subset
 import torch
-
 from auto_circuit.data import PromptDataLoader, PromptDataset
+from torch.utils.data import Subset
 
 from mi.data.indexed_prompt_data import IndexedPromptDataLoader
 
@@ -12,7 +11,9 @@ class TestIndexedPromptDataLoader:
         corrupt = clean.clone()
         corrupt[:, 1] = corrupt[:, 1] + 10
         answers = [torch.tensor([i], dtype=torch.long) for i in range(n_examples)]
-        wrong_answers = [torch.tensor([i + 100], dtype=torch.long) for i in range(n_examples)]
+        wrong_answers = [
+            torch.tensor([i + 100], dtype=torch.long) for i in range(n_examples)
+        ]
         return PromptDataset(
             clean_prompts=clean,
             corrupt_prompts=corrupt,

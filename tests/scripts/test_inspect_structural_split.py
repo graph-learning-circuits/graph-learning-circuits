@@ -1,191 +1,246 @@
 from __future__ import annotations
 
-from mi.data.exact_circuit_classes import CircuitCase, build_exact_circuit_classes
-from mi.data.interpbench_program_analysis import (
-    ProgramCaseAnalysis,
-    StructuralProgramFold,
-    StructuralProgramSplitManifest,
+import json
+import sys
+from types import SimpleNamespace
+
+from mi.utils.structural_splits import DEFAULT_STRUCTURAL_SPLIT_NAME
+from scripts import inspect_structural_split
+from scripts.inspect_structural_split import (
+    build_structural_split_audit,
+    format_structural_split_audit,
 )
-from scripts.inspect_structural_split import build_structural_split_audit
+
+DROPPED_CASE_REASON = (
+    "released model does not reach its SIIT early-stop accuracy threshold on the "
+    "maintained program"
+)
 
 
-def make_case(
-    case_id: str,
-    source: str,
-    program_name: str,
-    edges: list[tuple[str, str]],
-) -> CircuitCase:
-    nodes = tuple(sorted({node for edge in edges for node in edge}))
-    return CircuitCase(
-        case_id=case_id,
-        source=source,
-        program_name=program_name,
-        edges=tuple(sorted(edges)),
-        nodes=nodes,
-    )
-
-
-def make_analysis(
-    *,
-    case_id: str,
-    source: str,
-    template_hash: str,
-    skeleton_hash: str,
-    primitive_tags: tuple[str, ...],
-    support_hash: str,
-    helper_hashes: tuple[str, ...],
-    root_operator: str,
-) -> ProgramCaseAnalysis:
-    return ProgramCaseAnalysis(
-        case_id=case_id,
-        source=source,
-        template_hash=template_hash,
-        template_key=template_hash,
-        skeleton_hash=skeleton_hash,
-        skeleton_key=skeleton_hash,
-        primitive_tags=primitive_tags,
-        support_hash=support_hash,
-        support_key=support_hash,
-        helper_hashes=helper_hashes,
-        helper_names=helper_hashes,
-        main_function_name=root_operator,
-        root_path=f"/tmp/case_{case_id}.py",
-        root_operator=root_operator,
-        is_map_only=False,
-    )
-
-
-def test_build_structural_split_audit_reports_test_overlaps_and_excluded_atb():
-    cases = [
-        make_case("1", "original", "held out", [("a", "b")]),
-        make_case("2", "original", "train peer", [("a", "b")]),
-        make_case("3", "original", "other train", [("x", "y")]),
-        make_case("4", "new", "excluded atb", [("u", "v")]),
-    ]
-    analyses = [
-        make_analysis(
-            case_id="1",
-            source="original",
-            template_hash="template_a",
-            skeleton_hash="held_out_skeleton",
-            primitive_tags=("P",),
-            support_hash="support_a",
-            helper_hashes=("helper_shared",),
-            root_operator="op_test",
+def _manifest():
+    return SimpleNamespace(
+        split_identity_sha256="a" * 64,
+        test_case_ids=("3", "8"),
+        held_out_skeleton_ids=("s3", "s8"),
+        trainval_case_ids=("2", "7"),
+        excluded_case_ids=("24",),
+        dropped_case_ids=("31", "138"),
+        dropped_case_reason=DROPPED_CASE_REASON,
+        hard_link_edges=(
+            {
+                "relation": "source_skeleton",
+                "left_case_id": "2",
+                "right_case_id": "7",
+            },
+            {
+                "relation": "certified_behavior_zero",
+                "left_case_id": "8",
+                "right_case_id": "24",
+            },
         ),
-        make_analysis(
-            case_id="2",
-            source="original",
-            template_hash="template_a",
-            skeleton_hash="train_skeleton",
-            primitive_tags=("P",),
-            support_hash="support_b",
-            helper_hashes=("helper_shared",),
-            root_operator="op_train",
-        ),
-        make_analysis(
-            case_id="3",
-            source="original",
-            template_hash="template_c",
-            skeleton_hash="train_skeleton_2",
-            primitive_tags=("Q",),
-            support_hash="support_c",
-            helper_hashes=(),
-            root_operator="op_other",
-        ),
-        make_analysis(
-            case_id="4",
-            source="new",
-            template_hash="template_d",
-            skeleton_hash="held_out_skeleton",
-            primitive_tags=("P",),
-            support_hash="support_d",
-            helper_hashes=(),
-            root_operator="op_atb",
-        ),
-    ]
-    exact_classes = build_exact_circuit_classes(cases)
-    manifest = StructuralProgramSplitManifest(
-        benchmark="interpbench",
-        version=1,
-        n_folds=2,
-        trainval_case_ids=("2", "3"),
-        test_case_ids=("1",),
-        excluded_case_ids=("4",),
-        held_out_skeleton_ids=("held_out_skeleton",),
-        case_to_template_group={
-            "1": "template_a",
-            "2": "template_a",
-            "3": "template_c",
-            "4": "template_d",
-        },
-        case_to_skeleton_group={
-            "1": "held_out_skeleton",
-            "2": "train_skeleton",
-            "3": "train_skeleton_2",
-            "4": "held_out_skeleton",
-        },
-        case_to_exact_circuit_class={
-            "1": "1",
-            "2": "1",
-            "3": "3",
-            "4": "4",
-        },
-        case_to_leakage_group={
-            "1": "1",
-            "2": "1",
-            "3": "3",
-            "4": "4",
-        },
-        case_to_primitive_seen={
-            "1": True,
-            "2": True,
-            "3": False,
-            "4": True,
+        behavior_distance={
+            "version": 1,
+            "seed": 4065852539,
+            "sample_size": 8192,
+            "stability_prefix_size": 4096,
+            "family_wise_alpha": 0.05,
+            "empirical_pair_count": 6000,
         },
         folds=(
-            StructuralProgramFold(
-                fold_index=0,
-                train_case_ids=("3",),
-                val_case_ids=("2",),
-                train_group_ids=("3",),
-                val_group_ids=("1",),
-                diagnostics={},
-            ),
-            StructuralProgramFold(
-                fold_index=1,
-                train_case_ids=("2",),
-                val_case_ids=("3",),
-                train_group_ids=("1",),
-                val_group_ids=("3",),
-                diagnostics={},
-            ),
+            SimpleNamespace(fold_index=0, val_case_ids=("2",), val_group_ids=("2",)),
+            SimpleNamespace(fold_index=1, val_case_ids=("7",), val_group_ids=("7",)),
         ),
-        diagnostics={
-            "held_out_family_names": ["family_a"],
-            "held_out_selector_case_ids": ["1"],
-        },
     )
 
+
+def test_audit_reports_every_membership_of_the_record() -> None:
+    record = _manifest()
     audit = build_structural_split_audit(
-        cases=cases,
-        analyses=analyses,
-        exact_classes=exact_classes,
-        split_manifest=manifest,
-        split_spec={"name": "spec", "version": 1},
+        record,
+        split_spec={"name": "corrected", "version": 3},
+    )
+    assert audit["split_identity_sha256"] == record.split_identity_sha256
+    assert audit["held_out_case_ids"] == list(record.test_case_ids)
+    assert audit["held_out_skeleton_ids"] == list(record.held_out_skeleton_ids)
+    assert audit["trainval_case_ids"] == list(record.trainval_case_ids)
+    assert audit["excluded_case_ids"] == list(record.excluded_case_ids)
+    assert audit["dropped_case_ids"] == list(record.dropped_case_ids)
+    assert audit["dropped_case_reason"] == record.dropped_case_reason
+    assert audit["hard_link_relation_counts"] == {
+        "certified_behavior_zero": 1,
+        "source_skeleton": 1,
+    }
+    assert "held_out_family_names" not in audit
+
+
+def test_plain_text_includes_identity_counts_and_ordered_fold_memberships() -> None:
+    record = _manifest()
+    audit = build_structural_split_audit(
+        record,
+        split_spec={"name": "corrected", "version": 3},
+    )
+    rendered = format_structural_split_audit(audit)
+    assert f"split_identity_sha256={record.split_identity_sha256}" in rendered
+    assert "held_out_case_ids=" + ", ".join(record.test_case_ids) in rendered
+    assert "dropped_case_ids=" + ", ".join(record.dropped_case_ids) in rendered
+    assert f"dropped_case_reason={record.dropped_case_reason}" in rendered
+    assert (
+        "counts="
+        f"trainval:{len(record.trainval_case_ids)} "
+        f"test:{len(record.test_case_ids)} "
+        f"excluded:{len(record.excluded_case_ids)} "
+        f"dropped:{len(record.dropped_case_ids)}"
+    ) in rendered
+    for fold in record.folds:
+        assert (
+            f"fold_{fold.fold_index}_val_case_ids=" + ", ".join(fold.val_case_ids)
+        ) in rendered
+
+
+def test_default_cli_reads_the_existing_record_without_rebuilding(
+    monkeypatch,
+    capsys,
+) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(
+        inspect_structural_split,
+        "load_structural_split_spec",
+        lambda: {"name": "corrected", "version": 3},
+    )
+    monkeypatch.setattr(
+        inspect_structural_split,
+        "load_structural_program_split_record",
+        lambda: calls.append("load") or _manifest(),
+    )
+    monkeypatch.setattr(
+        inspect_structural_split,
+        "build_staged_structural_program_split_manifest",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            AssertionError("Default inspection must not rebuild the split.")
+        ),
+    )
+    monkeypatch.setattr(sys, "argv", ["inspect_structural_split.py", "--json"])
+
+    inspect_structural_split.main()
+
+    assert calls == ["load"]
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["split_identity_sha256"] == _manifest().split_identity_sha256
+    assert printed["dropped_case_ids"] == list(_manifest().dropped_case_ids)
+
+
+def test_cli_selects_the_requested_split_before_reading_anything(
+    monkeypatch,
+    capsys,
+) -> None:
+    """Check the split name before reading the split specification or record."""
+    calls: list[str] = []
+    monkeypatch.setattr(
+        inspect_structural_split,
+        "select_structural_split",
+        lambda name: calls.append(f"select {name}") or name,
+    )
+    monkeypatch.setattr(
+        inspect_structural_split,
+        "load_structural_split_spec",
+        lambda: calls.append("spec") or {"name": "b_spec", "version": 4},
+    )
+    monkeypatch.setattr(
+        inspect_structural_split,
+        "load_structural_program_split_record",
+        lambda: calls.append("record") or _manifest(),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "inspect_structural_split.py",
+            "--split",
+            DEFAULT_STRUCTURAL_SPLIT_NAME,
+            "--json",
+        ],
     )
 
-    assert audit["summary"]["n_test_cases"] == 1
-    assert audit["summary"]["n_trainval_cases"] == 2
-    assert audit["summary"]["n_excluded_cases"] == 1
-    assert audit["summary"]["n_excluded_atb_cases"] == 1
-    assert audit["summary"]["n_test_cases_with_train_exact_class_overlap"] == 1
-    assert audit["summary"]["n_test_cases_with_train_leakage_group_overlap"] == 1
-    assert audit["summary"]["n_test_cases_with_train_template_overlap"] == 1
-    assert audit["summary"]["n_test_cases_with_train_shared_subroutine_overlap"] == 1
-    assert audit["summary"]["n_test_cases_with_train_support_shift_overlap"] == 1
-    assert audit["excluded_atb_case_ids"] == ["4"]
-    assert audit["test_cases"][0]["train_exact_class_case_ids"] == ["2"]
-    assert audit["test_cases"][0]["train_same_template_case_ids"] == ["2"]
-    assert audit["test_cases"][0]["train_shared_subroutine_case_ids"] == ["2"]
-    assert audit["test_cases"][0]["train_support_shift_case_ids"] == ["2"]
+    inspect_structural_split.main()
+
+    assert calls == [f"select {DEFAULT_STRUCTURAL_SPLIT_NAME}", "spec", "record"]
+    assert json.loads(capsys.readouterr().out)["split_spec_name"] == "b_spec"
+
+
+def test_build_record_cli_writes_to_the_requested_path(
+    monkeypatch,
+    tmp_path,
+    capsys,
+) -> None:
+    manifest = _manifest()
+    calls: list[object] = []
+    spec = {"name": "corrected", "version": 3}
+    destination = tmp_path / "interpbench_structural_split_record.json"
+    monkeypatch.setattr(
+        inspect_structural_split,
+        "load_structural_split_spec",
+        lambda: spec,
+    )
+    monkeypatch.setattr(
+        inspect_structural_split,
+        "build_staged_structural_program_split_manifest",
+        lambda: calls.append("build") or manifest,
+    )
+    monkeypatch.setattr(
+        inspect_structural_split,
+        "write_split_record",
+        lambda value, path: calls.append(("write", value, path)) or manifest,
+    )
+    monkeypatch.setattr(
+        inspect_structural_split,
+        "load_structural_program_split_record",
+        lambda: (_ for _ in ()).throw(
+            AssertionError("Building the record must not read the existing one.")
+        ),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "inspect_structural_split.py",
+            "--build-record",
+            "--output",
+            str(destination),
+        ],
+    )
+
+    inspect_structural_split.main()
+
+    assert calls == ["build", ("write", manifest, destination)]
+    assert f"split_identity_sha256={manifest.split_identity_sha256}" in (
+        capsys.readouterr().out
+    )
+
+
+def test_build_record_defaults_to_the_result_root_inside_a_job(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    result_root = tmp_path / "result"
+    monkeypatch.setenv("MI_RESULT_ROOT", str(result_root))
+
+    assert inspect_structural_split.default_record_output_path() == (
+        result_root.resolve() / "interpbench_structural_split_record.json"
+    )
+
+
+def test_build_record_defaults_to_the_repository_record_outside_a_job(
+    monkeypatch,
+) -> None:
+    monkeypatch.delenv("MI_RESULT_ROOT", raising=False)
+
+    assert (
+        inspect_structural_split.default_record_output_path()
+        == (inspect_structural_split.structural_split_paths()[1])
+    )
+    assert inspect_structural_split.default_record_output_path().parts[-4:] == (
+        "config",
+        "splits",
+        DEFAULT_STRUCTURAL_SPLIT_NAME,
+        "record.json",
+    )

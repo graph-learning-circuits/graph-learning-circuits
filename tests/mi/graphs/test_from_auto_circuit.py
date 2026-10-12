@@ -12,26 +12,23 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-
-# conftest.py adds submodules/auto-circuit to sys.path
-from auto_circuit.types import DestNode, Edge, PruneScores, SrcNode
-from auto_circuit.utils.graph_utils import patchable_model
 from auto_circuit.model_utils.tracr_model_utils import get_tracr_model
+from auto_circuit.types import DestNode, Edge, SrcNode
+from auto_circuit.utils.graph_utils import patchable_model
 
-import mi.graphs.from_auto_circuit as from_auto_circuit
+from mi.graphs import from_auto_circuit
+from mi.graphs.feature_schema import (
+    EDGE_DIM,
+    NODE_DIM,
+    get_dims,
+)
 from mi.graphs.from_auto_circuit import (
     CircuitGraphBuilder,
     CircuitGraphData,
     NodeType,
+    edge_labels_to_prune_scores,
     format_auto_graph_node_name,
     get_node_type,
-    prune_scores_to_edge_labels,
-    edge_labels_to_prune_scores,
-)
-from mi.graphs.feature_schema import (
-    NODE_DIM,
-    EDGE_DIM,
-    get_dims,
 )
 from mi.graphs.raw_graph_artifact import raw_graph_artifact_hash
 from tests.mi.graphs.canonical_ordering_probe import (
@@ -52,9 +49,9 @@ def _assert_graph_data_equal(
     assert list(actual.edge_to_idx.items()) == list(expected.edge_to_idx.items())
     assert list(actual.idx_to_edge.items()) == list(expected.idx_to_edge.items())
     assert actual.node_names == expected.node_names
-    assert [
-        actual.idx_to_edge[index].seq_idx for index in range(actual.num_edges)
-    ] == [expected.idx_to_edge[index].seq_idx for index in range(expected.num_edges)]
+    assert [actual.idx_to_edge[index].seq_idx for index in range(actual.num_edges)] == [
+        expected.idx_to_edge[index].seq_idx for index in range(expected.num_edges)
+    ]
     assert torch.equal(actual.data.x, expected.data.x)
     assert torch.equal(actual.data.edge_index, expected.data.edge_index)
     assert torch.equal(actual.data.edge_attr, expected.data.edge_attr)
@@ -178,9 +175,10 @@ def test_build_is_stable_across_same_process_collection_permutations():
             edge_order=edge_order,
         )
         _assert_graph_data_equal(actual, baseline)
-        assert raw_graph_artifact_hash(
-            fixture_raw_graph_payload(actual, fixture)
-        ) == baseline_hash
+        assert (
+            raw_graph_artifact_hash(fixture_raw_graph_payload(actual, fixture))
+            == baseline_hash
+        )
 
 
 def test_build_keeps_source_as_shared_logical_node_representative(monkeypatch):
@@ -226,22 +224,12 @@ def test_build_is_stable_across_python_hash_seeds():
         (probe_path, repo_root),
         (repo_root / "src" / "mi" / "__init__.py", repo_root / "src"),
         (
-            repo_root
-            / "submodules"
-            / "auto-circuit"
-            / "auto_circuit"
-            / "types.py",
+            repo_root / "submodules" / "auto-circuit" / "auto_circuit" / "types.py",
             repo_root / "submodules" / "auto-circuit",
         ),
         (
-            repo_root
-            / "submodules"
-            / "mib-circuit-track"
-            / "EAP-IG"
-            / "src"
-            / "eap"
-            / "__init__.py",
-            repo_root / "submodules" / "mib-circuit-track" / "EAP-IG" / "src",
+            repo_root / "submodules" / "mib" / "EAP-IG" / "src" / "eap" / "__init__.py",
+            repo_root / "submodules" / "mib" / "EAP-IG" / "src",
         ),
     ]
     missing = [
@@ -255,9 +243,6 @@ def test_build_is_stable_across_python_hash_seeds():
     for seed in ("0", "1", "2", "42"):
         env = os.environ.copy()
         env["PYTHONHASHSEED"] = seed
-        env["MI_MEMORY_PROFILE"] = "0"
-        env["MI_PROFILE"] = "0"
-        env["MI_PROFILE_EVENTS"] = "0"
         env["PYTHONPATH"] = python_path
         completed = subprocess.run(
             [sys.executable, str(probe_path)],
@@ -285,8 +270,8 @@ def tracr_patchable_model(tracr_reverse_model):
     model = patchable_model(
         tracr_reverse_model,
         factorized=True,
-        slice_output="not_first_seq",  # Tracr needs this for proper evaluation
-        seq_len=6,  # Tracr reverse has fixed sequence length (5 + BOS)
+        slice_output="not_first_seq",
+        seq_len=6,  # Tracr reverse has a fixed sequence length of 5 plus BOS.
         separate_qkv=True,
         device="cpu",
     )
@@ -294,22 +279,18 @@ def tracr_patchable_model(tracr_reverse_model):
 
 
 class TestCircuitGraphBuilder:
-
     def test_build_creates_valid_graph(self, tracr_patchable_model):
         builder = CircuitGraphBuilder()
         graph_data = builder.build(tracr_patchable_model)
 
-        # Check basic structure
         assert graph_data.num_nodes > 0
         assert graph_data.num_edges > 0
 
-        # Check data object
         data = graph_data.data
         assert data.x is not None
         assert data.edge_index is not None
         assert data.edge_attr is not None
 
-        # Check shapes
         assert data.x.shape[0] == graph_data.num_nodes
         assert data.edge_index.shape[0] == 2
         assert data.edge_index.shape[1] == graph_data.num_edges
@@ -339,11 +320,9 @@ class TestCircuitGraphBuilder:
         builder = CircuitGraphBuilder()
         graph_data = builder.build(tracr_patchable_model)
 
-        # Check bidirectional mapping
         for edge, idx in graph_data.edge_to_idx.items():
             assert graph_data.idx_to_edge[idx] == edge
 
-        # Check all edges are mapped
         assert len(graph_data.edge_to_idx) == graph_data.num_edges
         assert len(graph_data.idx_to_edge) == graph_data.num_edges
 
@@ -351,55 +330,31 @@ class TestCircuitGraphBuilder:
         builder = CircuitGraphBuilder()
         graph_data = builder.build(tracr_patchable_model)
 
-        # All source nodes should be mapped
         for node in graph_data.src_nodes:
             key = (node.module_name, node.head_idx)
             assert key in graph_data.node_to_idx
 
-        # All dest nodes should be mapped
         for node in graph_data.dest_nodes:
             key = (node.module_name, node.head_idx)
             assert key in graph_data.node_to_idx
 
-    def test_build_profiles_internal_graph_stages_when_enabled(
-        self,
-        tracr_patchable_model,
-        monkeypatch,
-        capsys,
-    ):
-        monkeypatch.setenv("MI_MEMORY_PROFILE", "1")
-        monkeypatch.setenv("MI_GRAPH_EDGE_PROFILE_CHUNK", "16")
-
-        builder = CircuitGraphBuilder()
-        builder.build(tracr_patchable_model)
-
-        out = capsys.readouterr().out
-        assert "circuit graph sort_edges" in out
-        assert "circuit graph resolve_writers" in out
-        assert "circuit graph resolve_readers" in out
-        assert "circuit graph index_topology" in out
-        assert "circuit graph build_edge_features chunk=" in out
-        assert "circuit graph edge-shape-groups" in out
-
 
 class TestGroundTruthLabels:
-
     def test_build_with_ground_truth(self, tracr_patchable_model):
         builder = CircuitGraphBuilder()
 
-        # Create fake ground truth with first few edges
         edges = list(tracr_patchable_model.edges)
         ground_truth = set(edges[:5])
 
-        graph_data = builder.build(tracr_patchable_model, ground_truth_edges=ground_truth)
+        graph_data = builder.build(
+            tracr_patchable_model, ground_truth_edges=ground_truth
+        )
 
-        # Check labels exist
         assert graph_data.data.y is not None
         assert graph_data.data.y.shape[0] == graph_data.num_edges
 
-        # Check labels are correct
         labels = graph_data.get_ground_truth_mask()
-        assert labels.sum() == 5  # Only 5 edges are in ground truth
+        assert labels.sum() == 5
 
         for edge in ground_truth:
             idx = graph_data.edge_to_idx[edge]
@@ -414,24 +369,19 @@ class TestGroundTruthLabels:
 
 
 class TestPruneScoresConversion:
-
     def test_edge_labels_to_prune_scores_roundtrip(self, tracr_patchable_model):
         builder = CircuitGraphBuilder()
         graph_data = builder.build(tracr_patchable_model)
 
-        # Create random edge labels
         edge_labels = torch.rand(graph_data.num_edges)
 
-        # Convert to PruneScores
         prune_scores = edge_labels_to_prune_scores(
             tracr_patchable_model, graph_data, edge_labels
         )
 
-        # Check structure
         assert isinstance(prune_scores, dict)
         assert len(prune_scores) > 0
 
-        # Check that scores can be read back
         for edge, idx in graph_data.edge_to_idx.items():
             dest_module = edge.dest.module_name
             if dest_module in prune_scores:
@@ -440,12 +390,10 @@ class TestPruneScoresConversion:
 
 
 class TestNodeTypeDetection:
-
     def test_get_node_type_consistency(self, tracr_patchable_model):
         builder = CircuitGraphBuilder()
         graph_data = builder.build(tracr_patchable_model)
 
-        # Check that all nodes have valid types
         all_valid_types = set(NodeType)
 
         for node in graph_data.src_nodes:
@@ -460,7 +408,6 @@ class TestNodeTypeDetection:
         builder = CircuitGraphBuilder()
         graph_data = builder.build(tracr_patchable_model)
 
-        # Count how many nodes have UNKNOWN type
         unknown_count = 0
         total_src = len(graph_data.src_nodes)
         total_dest = len(graph_data.dest_nodes)
@@ -473,103 +420,17 @@ class TestNodeTypeDetection:
             if get_node_type(node) == NodeType.UNKNOWN:
                 unknown_count += 1
 
-        # Most nodes should be classified (allow some unknown)
         total_nodes = total_src + total_dest
         known_ratio = (total_nodes - unknown_count) / total_nodes
-        assert known_ratio > 0.5, f"Too many unknown nodes: {unknown_count}/{total_nodes}"
-
-
-
-class TestPruneScoresToEdgeLabels:
-
-    def test_prune_scores_to_edge_labels_basic(self, tracr_patchable_model):
-        builder = CircuitGraphBuilder()
-        graph_data = builder.build(tracr_patchable_model)
-
-        # Create prune_scores dict with random values
-        prune_scores = {}
-        for mod_name, mask in tracr_patchable_model.patch_masks.items():
-            prune_scores[mod_name] = torch.rand_like(mask)
-
-        labels = prune_scores_to_edge_labels(
-            graph_data, prune_scores, threshold=0.5, normalize=True
+        assert known_ratio > 0.5, (
+            f"Too many unknown nodes: {unknown_count}/{total_nodes}"
         )
-
-        assert labels.shape[0] == graph_data.num_edges
-        # Labels should be binary (0 or 1)
-        assert torch.all((labels == 0) | (labels == 1))
-
-    def test_prune_scores_to_edge_labels_threshold(self, tracr_patchable_model):
-        builder = CircuitGraphBuilder()
-        graph_data = builder.build(tracr_patchable_model)
-
-        # Create prune_scores with known values
-        prune_scores = {}
-        for mod_name, mask in tracr_patchable_model.patch_masks.items():
-            # Set all to 0.6 (above 0.5 threshold)
-            prune_scores[mod_name] = torch.full_like(mask, 0.6)
-
-        labels_low = prune_scores_to_edge_labels(
-            graph_data, prune_scores, threshold=0.3, normalize=False
-        )
-        labels_high = prune_scores_to_edge_labels(
-            graph_data, prune_scores, threshold=0.7, normalize=False
-        )
-
-        # Low threshold should include more edges
-        assert labels_low.sum() >= labels_high.sum()
-
-    def test_prune_scores_to_edge_labels_no_normalize(self, tracr_patchable_model):
-        builder = CircuitGraphBuilder()
-        graph_data = builder.build(tracr_patchable_model)
-
-        prune_scores = {}
-        for mod_name, mask in tracr_patchable_model.patch_masks.items():
-            prune_scores[mod_name] = torch.rand_like(mask)
-
-        labels = prune_scores_to_edge_labels(
-            graph_data, prune_scores, threshold=0.5, normalize=False
-        )
-
-        assert labels.shape[0] == graph_data.num_edges
-
-    def test_prune_scores_to_edge_labels_empty(self, tracr_patchable_model):
-        builder = CircuitGraphBuilder()
-        graph_data = builder.build(tracr_patchable_model)
-
-        # Empty prune_scores
-        prune_scores = {}
-
-        labels = prune_scores_to_edge_labels(
-            graph_data, prune_scores, threshold=0.5, normalize=True
-        )
-
-        # All labels should be zero
-        assert labels.sum() == 0
-
-    def test_prune_scores_to_edge_labels_constant_scores(self, tracr_patchable_model):
-        builder = CircuitGraphBuilder()
-        graph_data = builder.build(tracr_patchable_model)
-
-        # Create prune_scores with identical values (triggers line 371-372)
-        prune_scores = {}
-        for mod_name, mask in tracr_patchable_model.patch_masks.items():
-            prune_scores[mod_name] = torch.full_like(mask, 0.5)
-
-        labels = prune_scores_to_edge_labels(
-            graph_data, prune_scores, threshold=0.5, normalize=True
-        )
-
-        # Should not crash with division by zero
-        assert labels.shape[0] == graph_data.num_edges
 
 
 class TestNodeTypeSpecificCases:
-
     def test_mlp_input_node_type(self):
         from unittest.mock import MagicMock
 
-        # Create a mock node that should be detected as MLP_INPUT
         mock_node = MagicMock()
         mock_node.name = "blocks.0.mlp_input"
         mock_node.module_name = "blocks.0.mlp_in"
@@ -581,7 +442,6 @@ class TestNodeTypeSpecificCases:
     def test_unknown_node_type(self):
         from unittest.mock import MagicMock
 
-        # Create a mock node with unrecognizable names
         mock_node = MagicMock()
         mock_node.name = "some_random_node"
         mock_node.module_name = "totally.unknown.path"
@@ -603,10 +463,7 @@ class TestNodeTypeSpecificCases:
 
 
 class TestEdgeLabelsGradientPreservation:
-    """The edge-label to prune-score conversion sits between the graph learner and the
-    patched model, so a detach anywhere in it leaves the learner training on nothing
-    while every loss value still looks plausible.
-    """
+    """Check that gradients flow through ``edge_labels_to_prune_scores``."""
 
     def test_gradient_flows_through_prune_scores(self, tracr_patchable_model):
         builder = CircuitGraphBuilder()
@@ -617,20 +474,17 @@ class TestEdgeLabelsGradientPreservation:
             tracr_patchable_model, graph_data, edge_labels
         )
 
-        # Sum all prune scores and backpropagate
         total = sum(ps.sum() for ps in prune_scores.values())
         total.backward()
 
         assert edge_labels.grad is not None
         assert edge_labels.grad.shape == edge_labels.shape
-        # Each edge label should receive gradient of 1.0 (from sum)
         assert torch.allclose(edge_labels.grad, torch.ones_like(edge_labels.grad))
 
     def test_gradient_preserved_through_gnn_output(self, tracr_patchable_model):
         builder = CircuitGraphBuilder()
         graph_data = builder.build(tracr_patchable_model)
 
-        # Simulate GNN output (requires_grad=True like a real GNN output)
         gnn_output = torch.rand(graph_data.num_edges, requires_grad=True)
         sigmoid_output = torch.sigmoid(gnn_output)
 
@@ -638,70 +492,34 @@ class TestEdgeLabelsGradientPreservation:
             tracr_patchable_model, graph_data, sigmoid_output
         )
 
-        # Simulate a downstream loss on prune_scores
-        loss = sum((ps ** 2).sum() for ps in prune_scores.values())
+        loss = sum((ps**2).sum() for ps in prune_scores.values())
         loss.backward()
 
-        # Gradient should flow all the way back to gnn_output
         assert gnn_output.grad is not None
         assert not torch.all(gnn_output.grad == 0)
 
 
 class TestEdgeLabelsToScoresErrors:
-
     def test_wrong_size_edge_labels(self, tracr_patchable_model):
         builder = CircuitGraphBuilder()
         graph_data = builder.build(tracr_patchable_model)
 
-        # Create edge labels with wrong size - too small
-        wrong_labels = torch.rand(max(1, graph_data.num_edges - 10))  # Too few
+        wrong_labels = torch.rand(max(1, graph_data.num_edges - 10))
 
-        # Should raise IndexError when accessing out-of-bounds edge indices
         with pytest.raises(IndexError):
-            edge_labels_to_prune_scores(
-                tracr_patchable_model, graph_data, wrong_labels
-            )
+            edge_labels_to_prune_scores(tracr_patchable_model, graph_data, wrong_labels)
 
     def test_empty_edge_labels(self, tracr_patchable_model):
         builder = CircuitGraphBuilder()
         graph_data = builder.build(tracr_patchable_model)
 
-        # Empty tensor
         empty_labels = torch.tensor([])
 
-        # Should raise IndexError when accessing edge indices
         with pytest.raises(IndexError):
-            edge_labels_to_prune_scores(
-                tracr_patchable_model, graph_data, empty_labels
-            )
-
-
-class TestPruneScoresToEdgeLabelsErrors:
-
-    def test_missing_module_in_prune_scores(self, tracr_patchable_model):
-        builder = CircuitGraphBuilder()
-        graph_data = builder.build(tracr_patchable_model)
-
-        # prune_scores with only some modules
-        prune_scores = {}
-        module_names = list(tracr_patchable_model.patch_masks.keys())
-        if module_names:
-            # Only include first module
-            first_mod = module_names[0]
-            prune_scores[first_mod] = torch.rand_like(
-                tracr_patchable_model.patch_masks[first_mod]
-            )
-
-        # Should work without raising - missing modules get 0
-        labels = prune_scores_to_edge_labels(
-            graph_data, prune_scores, threshold=0.5, normalize=True
-        )
-
-        assert labels.shape[0] == graph_data.num_edges
+            edge_labels_to_prune_scores(tracr_patchable_model, graph_data, empty_labels)
 
 
 class TestFeatureValues:
-
     def test_static_node_features_are_zero_width(self, tracr_patchable_model):
         builder = CircuitGraphBuilder()
         graph_data = builder.build(tracr_patchable_model)
@@ -731,16 +549,24 @@ class TestFeatureValues:
         assert not any(re.fullmatch(r"m\d+", name) for name in mlp_names)
         assert all(name.endswith((".in", ".out")) for name in mlp_names)
 
-    def test_qkv_reader_edges_have_distinct_operator_features(self, tracr_patchable_model):
+    def test_qkv_reader_edges_have_distinct_operator_features(
+        self, tracr_patchable_model
+    ):
         builder = CircuitGraphBuilder()
         graph_data = builder.build(tracr_patchable_model)
 
         features_by_src: dict[str, dict[str, torch.Tensor]] = {}
         for edge, idx in graph_data.edge_to_idx.items():
-            src_name = graph_data.node_names[int(graph_data.data.edge_index[0, idx].item())]
-            dest_name = graph_data.node_names[int(graph_data.data.edge_index[1, idx].item())]
+            src_name = graph_data.node_names[
+                int(graph_data.data.edge_index[0, idx].item())
+            ]
+            dest_name = graph_data.node_names[
+                int(graph_data.data.edge_index[1, idx].item())
+            ]
             suffix = dest_name.rsplit(".", maxsplit=1)[-1]
-            if suffix in {"q", "k", "v"} and suffix not in features_by_src.setdefault(src_name, {}):
+            if suffix in {"q", "k", "v"} and suffix not in features_by_src.setdefault(
+                src_name, {}
+            ):
                 features_by_src[src_name][suffix] = graph_data.data.edge_attr[idx]
 
         matched_sources = [
@@ -761,8 +587,6 @@ class TestFeatureValues:
             ):
                 return
 
-        pytest.fail("Expected at least one source with distinct nonzero Q/K/V operator features")
-
-
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+        pytest.fail(
+            "Expected at least one source with distinct nonzero query, key, and value operator features."
+        )

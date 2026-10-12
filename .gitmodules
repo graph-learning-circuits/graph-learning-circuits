@@ -10,9 +10,6 @@
 [submodule "submodules/dagformer"]
 	path = submodules/dagformer
 	url = https://github.com/LUOyk1999/DAGformer.git
-[submodule "submodules/tracrbench"]
-	path = submodules/tracrbench
-	url = https://github.com/HannesThurnherr/TracrBench
 [submodule "submodules/tabpfn"]
 	path = submodules/tabpfn
 	url = https://github.com/PriorLabs/TabPFN.git
@@ -22,6 +19,6 @@
 [submodule "submodules/iit"]
 	path = submodules/iit
 	url = https://github.com/cybershiptrooper/iit.git
-[submodule "submodules/mib-circuit-track"]
-	path = submodules/mib-circuit-track
-	url = https://github.com/cisnlp/MIB-circuit-track.git
+[submodule "submodules/mib"]
+	path = submodules/mib
+	url = https://github.com/hannamw/MIB-circuit-track.git

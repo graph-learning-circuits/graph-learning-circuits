@@ -1,18 +1,18 @@
-"""Toy tests for the PyG PGExplainer circuit adapter."""
-
 from __future__ import annotations
 
-from dataclasses import astuple
 import math
+from dataclasses import astuple
 
 import pytest
 
 torch = pytest.importorskip("torch")
 pytest.importorskip("torch_geometric")
 
-from torch_geometric.explain.algorithm import PGExplainer as PyGPGExplainer  # noqa: E402
+from torch_geometric.explain.algorithm import (
+    PGExplainer as PyGPGExplainer,
+)
 
-from mi.importance.pg_explainer.adapter import (  # noqa: E402
+from mi.importance.pg_explainer.adapter import (
     CircuitPGExplainer,
     prediction_preservation_loss,
 )
@@ -53,12 +53,8 @@ def test_multilogit_loss_matches_pg_soft_target_cross_entropy_up_to_constant():
     clean_logits = torch.tensor([[1.0, -0.5, 0.25]])
     masked_logits = torch.tensor([[0.5, 0.0, -0.25]], requires_grad=True)
     target_probabilities = clean_logits.softmax(dim=-1)
-    cross_entropy = -(
-        target_probabilities * masked_logits.log_softmax(dim=-1)
-    ).sum()
-    clean_entropy = -(
-        target_probabilities * clean_logits.log_softmax(dim=-1)
-    ).sum()
+    cross_entropy = -(target_probabilities * masked_logits.log_softmax(dim=-1)).sum()
+    clean_entropy = -(target_probabilities * clean_logits.log_softmax(dim=-1)).sum()
 
     kl = prediction_preservation_loss(masked_logits, clean_logits)
 
@@ -124,9 +120,7 @@ def test_get_inputs_rejects_invalid_edge_features():
 def test_normalized_density_matches_source_sum_penalty_at_reference_size():
     num_edges = 10
     source_size_coefficient = 0.05
-    explainer = _make_explainer(
-        density_coefficient=num_edges * source_size_coefficient
-    )
+    explainer = _make_explainer(density_coefficient=num_edges * source_size_coefficient)
     sampled_logits = torch.linspace(-2.0, 2.0, num_edges)
 
     loss, metrics = explainer._circuit_loss(
@@ -140,9 +134,7 @@ def test_normalized_density_matches_source_sum_penalty_at_reference_size():
     assert metrics.density_penalty == pytest.approx(float(source_sum_penalty))
     assert metrics.mean_density == pytest.approx(float(edge_mask.mean()))
     assert float(loss) == pytest.approx(
-        metrics.faithfulness
-        + metrics.density_penalty
-        + metrics.entropy_penalty
+        metrics.faithfulness + metrics.density_penalty + metrics.entropy_penalty
     )
 
 
@@ -239,9 +231,7 @@ def test_fit_step_rejects_a_detached_faithfulness_path():
         explainer.fit_step(
             0,
             edge_features=torch.randn(4, 3),
-            faithfulness_terms=[
-                (1, lambda keep_mask: keep_mask.detach().mean())
-            ],
+            faithfulness_terms=[(1, lambda keep_mask: keep_mask.detach().mean())],
         )
 
 

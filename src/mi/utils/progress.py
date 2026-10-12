@@ -1,12 +1,12 @@
-"""Progress logging helpers for long-running cluster jobs."""
+"""Print timestamped progress messages if ``MI_PROGRESS_LOG`` is set to a value other than an empty string, ``0``, ``false``, or ``no``."""
 
 from __future__ import annotations
 
 import os
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
-from typing import Any, Iterator, Optional
 
 
 def progress_logging_enabled() -> bool:
@@ -14,28 +14,20 @@ def progress_logging_enabled() -> bool:
     return value.lower() not in {"", "0", "false", "no"}
 
 
-def safe_len(obj: Any) -> Optional[int]:
-    """Best-effort ``len()`` helper for iterables that may not expose length."""
-    try:
-        return len(obj)
-    except (TypeError, AttributeError):
-        return None
-
-
 def _timestamp() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def progress_log(message: str) -> None:
-    """Emit a timestamped progress log line when enabled."""
+    """Print ``message`` with a timestamp if progress logging is enabled."""
     if not progress_logging_enabled():
         return
     print(f"[progress {_timestamp()}] {message}", flush=True)
 
 
 @contextmanager
-def progress_stage(label: str, *, details: Optional[str] = None) -> Iterator[None]:
-    """Log a stage start/end pair with elapsed time when enabled."""
+def progress_stage(label: str, *, details: str | None = None) -> Iterator[None]:
+    """Log the start and end of a stage with its elapsed time if logging is enabled."""
     if not progress_logging_enabled():
         yield
         return

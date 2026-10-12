@@ -1,46 +1,40 @@
-"""Prompt dataloaders that expose which examples a batch came from.
+"""Prompt batches that include the dataset index of each example.
 
-auto-circuit's ``PromptDataLoader`` drops the dataset-local index of each
-example, so a batch cannot be traced back to its rows.
-The support/query trainer needs exactly that, to draw support examples from
-the complement of the current query batch rather than from anywhere.
-
-Subclassing keeps the change here instead of in the auto-circuit submodule.
+The indices let training choose support examples outside the current query batch.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 import torch
+from auto_circuit.data import BatchKey, PromptDataLoader, PromptPair
 from torch.utils.data import DataLoader, Dataset
 from transformer_lens.past_key_value_caching import HookedTransformerKeyValueCache
-
-from auto_circuit.data import BatchKey, PromptDataLoader, PromptPair
 
 
 @dataclass(frozen=True)
 class IndexedPromptPairBatch:
-    """Prompt batch with dataset-local example indices attached."""
+    """Prompt batch with the dataset index of each example."""
 
     key: BatchKey
     batch_diverge_idx: int
     clean: torch.Tensor
     corrupt: torch.Tensor
-    answers: List[torch.Tensor] | torch.Tensor
-    wrong_answers: List[torch.Tensor] | torch.Tensor
-    indices: Optional[torch.Tensor] = None
+    answers: list[torch.Tensor] | torch.Tensor
+    wrong_answers: list[torch.Tensor] | torch.Tensor
+    indices: torch.Tensor | None = None
 
 
-def _stack_or_list(tensors: List[torch.Tensor]) -> List[torch.Tensor] | torch.Tensor:
+def _stack_or_list(tensors: list[torch.Tensor]) -> list[torch.Tensor] | torch.Tensor:
     if all(tensor.shape == tensors[0].shape for tensor in tensors):
         return torch.stack(tensors)
     return tensors
 
 
 def indexed_prompt_collate(
-    batch: List[Tuple[int, PromptPair]],
+    batch: list[tuple[int, PromptPair]],
 ) -> IndexedPromptPairBatch:
     """Collate ``(idx, PromptPair)`` examples into an indexed batch."""
 
@@ -67,8 +61,8 @@ def indexed_prompt_collate(
     )
 
 
-class _IndexedPromptDataset(Dataset[Tuple[int, PromptPair]]):
-    """Wrap a prompt dataset so each item carries a dataloader-local index."""
+class _IndexedPromptDataset(Dataset[tuple[int, PromptPair]]):
+    """Return each prompt example with its dataset index."""
 
     def __init__(self, base_dataset: Dataset[Any]):
         self.base_dataset = base_dataset
@@ -76,7 +70,7 @@ class _IndexedPromptDataset(Dataset[Tuple[int, PromptPair]]):
     def __len__(self) -> int:
         return len(self.base_dataset)
 
-    def __getitem__(self, idx: int) -> Tuple[int, PromptPair]:
+    def __getitem__(self, idx: int) -> tuple[int, PromptPair]:
         item = self.base_dataset[idx]
         if not isinstance(item, PromptPair):
             raise TypeError(
@@ -87,16 +81,16 @@ class _IndexedPromptDataset(Dataset[Tuple[int, PromptPair]]):
 
 
 class IndexedPromptDataLoader(PromptDataLoader):
-    """PromptDataLoader variant that exposes dataset-local indices per batch."""
+    """PromptDataLoader whose batches include the dataset index of each example."""
 
     def __init__(
         self,
         prompt_dataset: Any,
-        seq_len: Optional[int],
+        seq_len: int | None,
         diverge_idx: int,
-        kv_cache: Optional[HookedTransformerKeyValueCache] = None,
-        seq_labels: Optional[List[str]] = None,
-        word_idxs: Optional[Dict[str, int]] = None,
+        kv_cache: HookedTransformerKeyValueCache | None = None,
+        seq_labels: list[str] | None = None,
+        word_idxs: dict[str, int] | None = None,
         **kwargs: Any,
     ):
         drop_last = bool(kwargs.pop("drop_last", True))
@@ -113,10 +107,3 @@ class IndexedPromptDataLoader(PromptDataLoader):
         assert kv_cache is None or diverge_idx > 0
         self.kv_cache = kv_cache
         self.word_idxs = {} if word_idxs is None else word_idxs
-
-
-__all__ = [
-    "IndexedPromptDataLoader",
-    "IndexedPromptPairBatch",
-    "indexed_prompt_collate",
-]

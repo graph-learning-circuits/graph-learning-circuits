@@ -1,15 +1,7 @@
-"""Reading the RASP programs behind benchmark cases, to split on what they compute.
+"""Build the evaluation split and its grouped 5-fold cross-validation from the benchmark programs.
 
-Exact circuit equality catches cases that produce the same graph, but two
-cases can compute the same thing through different graphs, and training on one
-still leaks into the other.
-Normalized program templates catch that; coarser skeletons group cases more
-loosely still and define the held-out test families.
-Primitive tags record which operations a case uses, so a held-out case can be
-checked for operations the training pool never contained.
-
-Splits are defined by templates and skeletons; exact classes remain as a
-diagnostic.
+Cases related to a held-out case are excluded from cross-validation.
+Primitive tags record the RASP operations that each program uses.
 """
 
 from __future__ import annotations
@@ -20,28 +12,39 @@ import functools
 import hashlib
 import json
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Iterable, Mapping, Sequence
 
 from mi.data.exact_circuit_classes import (
+    CircuitCase,
     ExactCircuitClass,
     build_exact_circuit_classes,
     exact_class_group_ids,
     find_unlabeled_isomorphic_matches,
-    load_staged_circuit_cases,
 )
-from mi.data.feature_bank import FeatureBankLayout, list_feature_bank_manifests
 from mi.data.interpbench import (
     ADDITIONAL_TRACRBENCH_CASE_ID_TO_TASK_NAME,
+    ADDITIONAL_TRACRBENCH_CASE_IDS,
     canonical_interpbench_case_ids,
+    canonical_interpbench_case_ids_by_source,
+    case_sort_key,
     list_interpbench_case_ids_on_disk,
-    load_tracrbench_eval_data,
-    validated_additional_tracrbench_case_ids,
+    load_additional_tracrbench_program_source,
+    resolve_interpbench_case_source,
 )
-from mi.utils.progress import progress_stage
+from mi.data.interpbench_behavior_distance import (
+    BEHAVIOR_DISTANCE_FAMILY_WISE_ALPHA,
+    BEHAVIOR_DISTANCE_PROTOCOL_VERSION,
+    BEHAVIOR_DISTANCE_SAMPLE_SIZE,
+    BEHAVIOR_DISTANCE_STABILITY_PREFIX_SIZE,
+    BehaviorDistanceReport,
+    BehaviorPairDistance,
+    build_behavior_distance_report,
+)
 from mi.utils.paths import get_repo_root
-
+from mi.utils.progress import progress_stage
+from mi.utils.structural_splits import structural_split_paths
 
 SOURCE_LABELS = {
     "original": "InterpBench",
@@ -49,13 +52,10 @@ SOURCE_LABELS = {
 }
 
 _ORDER_COMPARISONS = {"LT", "LEQ", "GT", "GEQ"}
-STRUCTURAL_SPLIT_CANONICALIZER_VERSION = 1
-
-
-def _case_sort_key(case_id: str) -> tuple[int, int | str]:
-    if str(case_id).isdigit():
-        return (0, int(case_id))
-    return (1, str(case_id))
+STRUCTURAL_SPLIT_CANONICALIZER_VERSION = 3
+STRUCTURAL_SPLIT_SPEC_VERSION = 4
+STRUCTURAL_SPLIT_RECORD_VERSION = 4
+FOLD_ASSIGNMENT_BEHAVIOR_BALANCED = "behavior_weighted_balance"
 
 
 def _sha256_short(payload: str) -> str:
@@ -63,12 +63,12 @@ def _sha256_short(payload: str) -> str:
 
 
 def is_non_rasp_interpbench_case(case_id: str) -> bool:
-    """Return whether one staged case is the non-RASP IOI-style case."""
+    """Return whether a case is the IOI case, which has no RASP program."""
     return "ioi" in str(case_id).lower()
 
 
 def _is_original_case(case_id: str) -> bool:
-    return str(case_id) not in ADDITIONAL_TRACRBENCH_CASE_ID_TO_TASK_NAME
+    return resolve_interpbench_case_source(str(case_id)) == "original"
 
 
 def _original_case_path(case_id: str) -> Path:
@@ -112,9 +112,7 @@ def _strip_docstring(statements: Sequence[ast.stmt]) -> list[ast.stmt]:
 
 def _top_level_function_map(module_ast: ast.Module) -> dict[str, ast.FunctionDef]:
     return {
-        node.name: node
-        for node in module_ast.body
-        if isinstance(node, ast.FunctionDef)
+        node.name: node for node in module_ast.body if isinstance(node, ast.FunctionDef)
     }
 
 
@@ -150,7 +148,7 @@ def _called_name_ids(node: ast.AST) -> set[str]:
 
 @dataclass(frozen=True)
 class ProgramSourceBundle:
-    """One case's reachable program-builder source bundle."""
+    """Source of the function that builds the RASP program of a case and of every function it calls."""
 
     case_id: str
     source: str
@@ -279,8 +277,8 @@ def _load_original_bundle(case_id: str) -> ProgramSourceBundle:
 
 def _load_atb_bundle(case_id: str) -> ProgramSourceBundle:
     task_name = ADDITIONAL_TRACRBENCH_CASE_ID_TO_TASK_NAME[str(case_id)]
-    task_spec = load_tracrbench_eval_data()[task_name]
-    module_ast = ast.parse(str(task_spec["rasp_code"]))
+    program_source = load_additional_tracrbench_program_source(str(case_id))
+    module_ast = ast.parse(program_source)
     local_functions = _top_level_function_map(module_ast)
     root_function = local_functions[task_name]
     reachable = _collect_reachable_functions(
@@ -300,7 +298,7 @@ def _load_atb_bundle(case_id: str) -> ProgramSourceBundle:
     return ProgramSourceBundle(
         case_id=str(case_id),
         source="new",
-        root_path=f"tracrbench:{task_name}",
+        root_path=f"courtney:{task_name}",
         main_function_name=task_name,
         functions=functions,
         support_key="",
@@ -308,14 +306,18 @@ def _load_atb_bundle(case_id: str) -> ProgramSourceBundle:
 
 
 def load_program_source_bundle(case_id: str) -> ProgramSourceBundle:
-    """Load the reachable program-builder bundle for one case."""
+    """Load the source of the RASP program of a case and of every function it calls."""
     if _is_original_case(case_id):
         return _load_original_bundle(str(case_id))
     return _load_atb_bundle(str(case_id))
 
 
 def _copy_name(node: ast.Name, identifier: str) -> ast.Name:
-    return ast.Name(id=identifier, ctx=copy.deepcopy(node.ctx))
+    """Return a copy of ``node`` with a new identifier and the same source location and context."""
+    return ast.copy_location(
+        ast.Name(id=identifier, ctx=copy.deepcopy(node.ctx)),
+        node,
+    )
 
 
 def _full_attr_name(node: ast.AST) -> str | None:
@@ -373,8 +375,7 @@ def _is_identity_lambda(lambda_node: ast.Lambda) -> bool:
 
 def _uses_any_name(node: ast.AST, names: set[str]) -> bool:
     return any(
-        isinstance(child, ast.Name) and child.id in names
-        for child in ast.walk(node)
+        isinstance(child, ast.Name) and child.id in names for child in ast.walk(node)
     )
 
 
@@ -468,8 +469,7 @@ class _CanonicalTransformer(ast.NodeTransformer):
         self._arg_counts.append(0)
         function_copy.args = self.visit(function_copy.args)
         function_copy.body = [
-            self.visit(statement)
-            for statement in _strip_docstring(function_copy.body)
+            self.visit(statement) for statement in _strip_docstring(function_copy.body)
         ]
         self._arg_counts.pop()
         self._scope_stack.pop()
@@ -477,14 +477,20 @@ class _CanonicalTransformer(ast.NodeTransformer):
 
     def visit_arguments(self, node: ast.arguments) -> ast.AST:
         arguments_copy = copy.deepcopy(node)
-        arguments_copy.posonlyargs = [self.visit(arg) for arg in arguments_copy.posonlyargs]
+        arguments_copy.posonlyargs = [
+            self.visit(arg) for arg in arguments_copy.posonlyargs
+        ]
         arguments_copy.args = [self.visit(arg) for arg in arguments_copy.args]
-        arguments_copy.kwonlyargs = [self.visit(arg) for arg in arguments_copy.kwonlyargs]
+        arguments_copy.kwonlyargs = [
+            self.visit(arg) for arg in arguments_copy.kwonlyargs
+        ]
         if arguments_copy.vararg is not None:
             arguments_copy.vararg = self.visit(arguments_copy.vararg)
         if arguments_copy.kwarg is not None:
             arguments_copy.kwarg = self.visit(arguments_copy.kwarg)
-        arguments_copy.defaults = [self.visit(default) for default in arguments_copy.defaults]
+        arguments_copy.defaults = [
+            self.visit(default) for default in arguments_copy.defaults
+        ]
         arguments_copy.kw_defaults = [
             None if default is None else self.visit(default)
             for default in arguments_copy.kw_defaults
@@ -703,7 +709,9 @@ def _infer_root_operator(bundle: ProgramSourceBundle) -> str:
             target = statement.targets[0]
             if isinstance(target, ast.Name):
                 assignments[target.id] = statement.value
-        elif isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name):
+        elif isinstance(statement, ast.AnnAssign) and isinstance(
+            statement.target, ast.Name
+        ):
             assignments[statement.target.id] = statement.value
         elif isinstance(statement, ast.Return):
             current = _strip_named_expr(statement.value)
@@ -725,7 +733,7 @@ def _infer_root_operator(bundle: ProgramSourceBundle) -> str:
 
 @dataclass(frozen=True)
 class ProgramCaseAnalysis:
-    """Static symbolic summary for one InterpBench-style case."""
+    """Static analysis of the RASP program of one case."""
 
     case_id: str
     source: str
@@ -750,19 +758,6 @@ class ProgramCaseAnalysis:
     @property
     def primitive_set(self) -> tuple[str, ...]:
         return tuple(sorted(set(self.primitive_tags)))
-
-    @property
-    def primitive_signature(self) -> str:
-        counts = Counter(self.primitive_tags)
-        return ", ".join(f"{tag} x{counts[tag]}" for tag in sorted(counts))
-
-    @property
-    def family_hash(self) -> str:
-        return self.skeleton_hash
-
-    @property
-    def family_key(self) -> str:
-        return self.skeleton_key
 
     @property
     def source_path(self) -> str:
@@ -793,35 +788,41 @@ def analyze_interpbench_case(case_id: str) -> ProgramCaseAnalysis:
         main_function_name=bundle.main_function_name,
         root_path=bundle.root_path,
         root_operator=_infer_root_operator(bundle),
-        is_map_only=bool(primitive_tags) and all(
-            primitive_tag.startswith("MAP(") for primitive_tag in primitive_tags
-        ),
+        is_map_only=bool(primitive_tags)
+        and all(primitive_tag.startswith("MAP(") for primitive_tag in primitive_tags),
     )
 
 
 def analyze_interpbench_cases(case_ids: Sequence[str]) -> list[ProgramCaseAnalysis]:
-    """Analyze a deterministic case-id sequence."""
+    """Analyze each case in ``case_ids`` in order."""
     return [analyze_interpbench_case(case_id) for case_id in case_ids]
 
 
-def template_groups(analyses: Sequence[ProgramCaseAnalysis]) -> dict[str, tuple[str, ...]]:
-    """Group case IDs by normalized program template hash."""
+def template_groups(
+    analyses: Sequence[ProgramCaseAnalysis],
+) -> dict[str, tuple[str, ...]]:
+    """Group case IDs by the hash of their normalized program template."""
     grouped: dict[str, list[str]] = defaultdict(list)
     for analysis in analyses:
         grouped[analysis.template_hash].append(analysis.case_id)
     return {
-        template_hash: tuple(sorted(case_ids, key=_case_sort_key))
+        template_hash: tuple(sorted(case_ids, key=case_sort_key))
         for template_hash, case_ids in grouped.items()
     }
 
 
-def skeleton_groups(analyses: Sequence[ProgramCaseAnalysis]) -> dict[str, tuple[str, ...]]:
-    """Group case IDs by coarser structural program skeleton hash."""
+def skeleton_groups(
+    analyses: Sequence[ProgramCaseAnalysis],
+) -> dict[str, tuple[str, ...]]:
+    """Group case IDs by the hash of their program skeleton.
+
+    A skeleton replaces the lambdas and comparisons of a program template with coarse classes.
+    """
     grouped: dict[str, list[str]] = defaultdict(list)
     for analysis in analyses:
         grouped[analysis.skeleton_hash].append(analysis.case_id)
     return {
-        skeleton_hash: tuple(sorted(case_ids, key=_case_sort_key))
+        skeleton_hash: tuple(sorted(case_ids, key=case_sort_key))
         for skeleton_hash, case_ids in grouped.items()
     }
 
@@ -849,14 +850,18 @@ def build_leakage_group_ids(
     *,
     case_to_exact_circuit_class: Mapping[str, str],
     role_preserving_isomorphic_exact_class_pairs: Sequence[tuple[str, str]] = (),
+    certified_behavior_pairs: Sequence[tuple[str, str]] = (),
 ) -> dict[str, str]:
-    """Group cases that would leak into each other across a split.
+    """Map each case ID to the representative case ID of its group of related cases.
 
-    Leakage is the union of three relations: matching normalized templates,
-    equal labeled circuits, and role-preserving isomorphism between exact
-    classes.
-    Grouping under the union rather than any one relation means a pair caught
-    by only one of them still lands in the same fold.
+    Two cases are related when any of the following holds:
+
+    - Their programs have the same template or the same skeleton.
+    - Their behavior is proven equivalent.
+    - Their labeled circuits are identical.
+    - Their circuits are isomorphic with matching node roles.
+
+    The groups are the connected components of this relation.
     """
     case_ids = [analysis.case_id for analysis in analyses]
     uf = _UnionFind(case_ids)
@@ -865,22 +870,37 @@ def build_leakage_group_ids(
             leader = members[0]
             for other in members[1:]:
                 uf.union(leader, other)
+    for members in skeleton_groups(analyses).values():
+        if members:
+            leader = members[0]
+            for other in members[1:]:
+                uf.union(leader, other)
+    for left_case_id, right_case_id in certified_behavior_pairs:
+        if left_case_id not in uf.parent or right_case_id not in uf.parent:
+            raise KeyError(
+                "A pair of cases with proven equal behavior references a case outside the split: "
+                f"{left_case_id!r}, {right_case_id!r}."
+            )
+        uf.union(left_case_id, right_case_id)
     by_exact: dict[str, list[str]] = defaultdict(list)
     for case_id in case_ids:
         by_exact[str(case_to_exact_circuit_class[case_id])].append(case_id)
     for members in by_exact.values():
-        ordered = sorted(members, key=_case_sort_key)
+        ordered = sorted(members, key=case_sort_key)
         leader = ordered[0]
         for other in ordered[1:]:
             uf.union(leader, other)
-    for left_exact_class, right_exact_class in role_preserving_isomorphic_exact_class_pairs:
+    for (
+        left_exact_class,
+        right_exact_class,
+    ) in role_preserving_isomorphic_exact_class_pairs:
         left_members = sorted(
             by_exact.get(str(left_exact_class), []),
-            key=_case_sort_key,
+            key=case_sort_key,
         )
         right_members = sorted(
             by_exact.get(str(right_exact_class), []),
-            key=_case_sort_key,
+            key=case_sort_key,
         )
         if not left_members or not right_members:
             continue
@@ -890,7 +910,7 @@ def build_leakage_group_ids(
         components[uf.find(case_id)].append(case_id)
     case_to_group: dict[str, str] = {}
     for members in components.values():
-        representative = sorted(members, key=_case_sort_key)[0]
+        representative = sorted(members, key=case_sort_key)[0]
         for case_id in members:
             case_to_group[case_id] = representative
     return case_to_group
@@ -898,7 +918,7 @@ def build_leakage_group_ids(
 
 @dataclass(frozen=True)
 class StructuralProgramFold:
-    """One grouped CV fold over symbolic leakage groups."""
+    """One fold of grouped cross-validation."""
 
     fold_index: int
     train_case_ids: tuple[str, ...]
@@ -920,7 +940,7 @@ class StructuralProgramFold:
 
 @dataclass(frozen=True)
 class StructuralProgramSplitManifest:
-    """Held-out InterpBench structural test plus grouped CV train/val folds."""
+    """Held-out cases and grouped cross-validation folds of the evaluation split."""
 
     benchmark: str
     version: int
@@ -932,15 +952,16 @@ class StructuralProgramSplitManifest:
     case_to_template_group: dict[str, str]
     case_to_skeleton_group: dict[str, str]
     case_to_exact_circuit_class: dict[str, str]
+    case_to_behavior_group: dict[str, str]
     case_to_leakage_group: dict[str, str]
     case_to_primitive_seen: dict[str, bool]
+    hard_link_edges: tuple[dict[str, str], ...]
+    behavior_distance: dict[str, object]
     folds: tuple[StructuralProgramFold, ...]
     diagnostics: dict[str, object]
-
-    @property
-    def case_to_primitive_seen_in_trainval_pool(self) -> dict[str, bool]:
-        """Return the trainval-pool primitive-support diagnostic explicitly."""
-        return self.case_to_primitive_seen
+    dropped_case_ids: tuple[str, ...] = ()
+    dropped_case_reason: str = ""
+    split_identity_sha256: str = ""
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -950,14 +971,19 @@ class StructuralProgramSplitManifest:
             "trainval_case_ids": list(self.trainval_case_ids),
             "test_case_ids": list(self.test_case_ids),
             "excluded_case_ids": list(self.excluded_case_ids),
+            "dropped_case_ids": list(self.dropped_case_ids),
+            "dropped_case_reason": self.dropped_case_reason,
             "held_out_skeleton_ids": list(self.held_out_skeleton_ids),
             "case_to_template_group": dict(self.case_to_template_group),
             "case_to_skeleton_group": dict(self.case_to_skeleton_group),
             "case_to_exact_circuit_class": dict(self.case_to_exact_circuit_class),
+            "case_to_behavior_group": dict(self.case_to_behavior_group),
             "case_to_leakage_group": dict(self.case_to_leakage_group),
             "case_to_primitive_seen": dict(self.case_to_primitive_seen),
-            "case_to_primitive_seen_in_trainval_pool": dict(self.case_to_primitive_seen),
+            "hard_link_edges": [dict(edge) for edge in self.hard_link_edges],
+            "behavior_distance": dict(self.behavior_distance),
             "folds": [fold.to_dict() for fold in self.folds],
+            "split_identity_sha256": self.split_identity_sha256,
             "diagnostics": dict(self.diagnostics),
         }
 
@@ -986,8 +1012,12 @@ def _fold_diagnostics(
     val_group_ids: Sequence[str],
     analyses_by_case: Mapping[str, ProgramCaseAnalysis],
 ) -> dict[str, object]:
-    train_lengths = [len(analyses_by_case[case_id].primitive_tags) for case_id in train_case_ids]
-    val_lengths = [len(analyses_by_case[case_id].primitive_tags) for case_id in val_case_ids]
+    train_lengths = [
+        len(analyses_by_case[case_id].primitive_tags) for case_id in train_case_ids
+    ]
+    val_lengths = [
+        len(analyses_by_case[case_id].primitive_tags) for case_id in val_case_ids
+    ]
     return {
         "n_train_leakage_groups": len(train_group_ids),
         "n_val_leakage_groups": len(val_group_ids),
@@ -1007,7 +1037,7 @@ def _primitive_seen_flags(
     case_to_leakage_group: Mapping[str, str],
     min_support_groups: int,
 ) -> dict[str, bool]:
-    """Mark which cases have all primitives covered by the full trainval pool."""
+    """Return, for each case, whether every primitive of the case occurs in at least ``min_support_groups`` groups of cross-validation cases."""
     analyses_by_case = {analysis.case_id: analysis for analysis in analyses}
     primitive_support: dict[str, set[str]] = defaultdict(set)
     for case_id in trainval_case_ids:
@@ -1020,7 +1050,8 @@ def _primitive_seen_flags(
         if len(groups) >= int(min_support_groups)
     }
     return {
-        analysis.case_id: bool(set(analysis.primitive_set)) and set(analysis.primitive_set) <= seen_primitives
+        analysis.case_id: bool(set(analysis.primitive_set))
+        and set(analysis.primitive_set) <= seen_primitives
         for analysis in analyses
     }
 
@@ -1028,146 +1059,454 @@ def _primitive_seen_flags(
 def _normalize_case_id_sequence(case_ids: Sequence[object]) -> tuple[str, ...]:
     return tuple(
         sorted(
-            {
-                str(case_id).strip()
-                for case_id in case_ids
-                if str(case_id).strip()
-            },
-            key=_case_sort_key,
+            {str(case_id).strip() for case_id in case_ids if str(case_id).strip()},
+            key=case_sort_key,
         )
     )
 
 
-def _resolve_split_spec_targets(
-    analyses: Sequence[ProgramCaseAnalysis],
-    *,
+def structural_program_split_record_identity_sha256(
+    record: Mapping[str, object],
+) -> str:
+    """Return the SHA-256 identifier of a split record, computed without its ``split_identity_sha256`` field."""
+    payload = dict(record)
+    payload.pop("split_identity_sha256", None)
+    canonical_payload = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical_payload).hexdigest()
+
+
+def _validated_split_spec(
     split_spec: Mapping[str, object],
-) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
-    analyses_by_case = {analysis.case_id: analysis for analysis in analyses}
-    held_out_case_ids: list[str] = []
-    held_out_family_names: list[str] = []
-    for raw_key in ("held_out_case_ids", "held_out_original_case_ids"):
-        raw_ids = split_spec.get(raw_key, [])
-        if raw_ids:
-            held_out_case_ids.extend(str(case_id) for case_id in raw_ids)
-    raw_families = split_spec.get("held_out_families", [])
-    if raw_families:
-        if not isinstance(raw_families, Sequence):
-            raise TypeError("Expected held_out_families to be a sequence of dicts.")
-        for family in raw_families:
-            if not isinstance(family, Mapping):
-                raise TypeError("Expected each held_out_families entry to be a dict.")
-            family_name = str(family.get("family_name", "")).strip()
-            if family_name:
-                held_out_family_names.append(family_name)
-            representative_case_ids = family.get("representative_case_ids", [])
-            held_out_case_ids.extend(str(case_id) for case_id in representative_case_ids)
-    resolved_case_ids = _normalize_case_id_sequence(held_out_case_ids)
-    missing_case_ids = [
-        case_id for case_id in resolved_case_ids
-        if case_id not in analyses_by_case
-    ]
-    if missing_case_ids:
-        raise ValueError(
-            "Structural split spec references unknown case IDs: "
-            + ", ".join(missing_case_ids)
-        )
-    invalid_case_ids = [
-        case_id for case_id in resolved_case_ids
-        if analyses_by_case[case_id].source != "original"
-        or is_non_rasp_interpbench_case(case_id)
-    ]
-    if invalid_case_ids:
-        raise ValueError(
-            "Structural split spec may only select original non-IOI InterpBench cases: "
-            + ", ".join(invalid_case_ids)
-        )
-    explicit_skeleton_ids = _normalize_case_id_sequence(
-        split_spec.get("held_out_skeleton_ids", [])
-    )
-    resolved_skeleton_ids = {
-        analysis.skeleton_hash
-        for case_id, analysis in analyses_by_case.items()
-        if case_id in resolved_case_ids
+) -> tuple[dict[str, object], tuple[str, ...], tuple[str, ...]]:
+    payload = dict(split_spec)
+    expected_fields = {
+        "name",
+        "version",
+        "benchmark",
+        "canonicalizer_version",
+        "n_folds",
+        "min_primitive_support_groups",
+        "fold_assignment",
+        "held_out_case_ids",
+        "dropped_case_ids",
+        "dropped_case_reason",
+        "behavior_distance",
+        "notes",
     }
-    resolved_skeleton_ids.update(str(skeleton_id) for skeleton_id in explicit_skeleton_ids)
-    return (
-        tuple(sorted(resolved_skeleton_ids)),
-        resolved_case_ids,
-        tuple(sorted(set(held_out_family_names))),
+    if set(payload) != expected_fields:
+        missing = sorted(expected_fields - set(payload))
+        extra = sorted(set(payload) - expected_fields)
+        raise ValueError(
+            f"Split specification has the wrong fields: missing={missing}, extra={extra}."
+        )
+    if int(payload.get("version", 0)) != STRUCTURAL_SPLIT_SPEC_VERSION:
+        raise ValueError(
+            f"Expected split specification version {STRUCTURAL_SPLIT_SPEC_VERSION}."
+        )
+    if payload.get("benchmark") != "interpbench":
+        raise ValueError("Split specification benchmark must be 'interpbench'.")
+    if (
+        int(payload.get("canonicalizer_version", 0))
+        != STRUCTURAL_SPLIT_CANONICALIZER_VERSION
+    ):
+        raise ValueError(
+            "Split specification canonicalizer_version does not match the code."
+        )
+    if int(payload.get("n_folds", 0)) != 5:
+        raise ValueError("Expected n_folds to be 5.")
+    min_support_groups = payload.get("min_primitive_support_groups")
+    if (
+        isinstance(min_support_groups, bool)
+        or not isinstance(min_support_groups, int)
+        or min_support_groups <= 0
+    ):
+        raise ValueError("min_primitive_support_groups must be a positive integer.")
+    raw_held_out = payload.get("held_out_case_ids")
+    if not isinstance(raw_held_out, Sequence) or isinstance(raw_held_out, (str, bytes)):
+        raise TypeError("Split specification held_out_case_ids must be a sequence.")
+    held_out_case_ids = _normalize_case_id_sequence(raw_held_out)
+    if len(held_out_case_ids) != 16:
+        raise ValueError("Expected exactly 16 held-out cases.")
+    original_case_ids, additional_case_ids = canonical_interpbench_case_ids_by_source(
+        include_ioi=False
     )
+    canonical_case_ids = {*original_case_ids, *additional_case_ids}
+    if payload.get("fold_assignment") != {
+        "strategy": FOLD_ASSIGNMENT_BEHAVIOR_BALANCED,
+        "reference": "",
+        "reference_fold_case_ids": [[], [], [], [], []],
+    }:
+        raise ValueError(
+            f"Expected fold_assignment strategy {FOLD_ASSIGNMENT_BEHAVIOR_BALANCED!r} without a reference split."
+        )
+    unknown_held_out = sorted(
+        set(held_out_case_ids) - canonical_case_ids,
+        key=case_sort_key,
+    )
+    if unknown_held_out:
+        raise ValueError(
+            "Every held-out case must be a known InterpBench or "
+            f"AdditionalTracrBench case, got {unknown_held_out}."
+        )
+    behavior = payload.get("behavior_distance")
+    if not isinstance(behavior, Mapping):
+        raise TypeError("Split specification must define behavior_distance.")
+    expected_behavior = {
+        "protocol_version": BEHAVIOR_DISTANCE_PROTOCOL_VERSION,
+        "sample_size": BEHAVIOR_DISTANCE_SAMPLE_SIZE,
+        "stability_prefix_size": BEHAVIOR_DISTANCE_STABILITY_PREFIX_SIZE,
+        "family_wise_alpha": BEHAVIOR_DISTANCE_FAMILY_WISE_ALPHA,
+    }
+    for key, expected in expected_behavior.items():
+        if behavior.get(key) != expected:
+            raise ValueError(
+                f"Split specification behavior_distance.{key} must equal {expected!r}."
+            )
+    seed = behavior.get("seed")
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise TypeError(
+            "Split specification behavior_distance.seed must be an integer."
+        )
+    raw_dropped = payload.get("dropped_case_ids")
+    if not isinstance(raw_dropped, Sequence) or isinstance(raw_dropped, (str, bytes)):
+        raise TypeError("Split specification dropped_case_ids must be a sequence.")
+    dropped_case_ids = _normalize_case_id_sequence(raw_dropped)
+    unknown_dropped = sorted(
+        set(dropped_case_ids) - canonical_case_ids, key=case_sort_key
+    )
+    if unknown_dropped:
+        raise ValueError(
+            "Every dropped case must be a known InterpBench or "
+            f"AdditionalTracrBench case, got {unknown_dropped}."
+        )
+    dropped_held_out = sorted(
+        set(dropped_case_ids) & set(held_out_case_ids),
+        key=case_sort_key,
+    )
+    if dropped_held_out:
+        raise ValueError(
+            f"A held-out evaluation case cannot be dropped, got {dropped_held_out}."
+        )
+    dropped_reason = payload.get("dropped_case_reason")
+    if not isinstance(dropped_reason, str):
+        raise TypeError("Split specification dropped_case_reason must be a string.")
+    if bool(dropped_case_ids) != bool(dropped_reason.strip()):
+        raise ValueError(
+            "dropped_case_ids and dropped_case_reason must either both be empty "
+            "or both be set."
+        )
+    return payload, held_out_case_ids, dropped_case_ids
+
+
+def retained_case_ids(dropped_case_ids: Sequence[str] = ()) -> tuple[str, ...]:
+    """Return the InterpBench and AdditionalTracrBench case IDs other than the IOI case and ``dropped_case_ids``."""
+    original_case_ids, additional_case_ids = canonical_interpbench_case_ids_by_source(
+        include_ioi=False
+    )
+    dropped = {str(case_id) for case_id in dropped_case_ids}
+    return tuple(
+        case_id
+        for case_id in (*original_case_ids, *additional_case_ids)
+        if case_id not in dropped
+    )
+
+
+def _ordered_pair_id(left_case_id: str, right_case_id: str) -> str:
+    left, right = sorted((str(left_case_id), str(right_case_id)), key=case_sort_key)
+    return f"{left}|{right}"
+
+
+def _certified_behavior_pairs(
+    report: BehaviorDistanceReport,
+) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        (pair.left_case_id, pair.right_case_id)
+        for pair in report.pairs.values()
+        if pair.certified_zero
+    )
+
+
+def _behavior_group_ids(
+    case_ids: Sequence[str],
+    certified_pairs: Sequence[tuple[str, str]],
+) -> dict[str, str]:
+    uf = _UnionFind(case_ids)
+    for left_case_id, right_case_id in certified_pairs:
+        uf.union(left_case_id, right_case_id)
+    components: dict[str, list[str]] = defaultdict(list)
+    for case_id in case_ids:
+        components[uf.find(case_id)].append(case_id)
+    result: dict[str, str] = {}
+    for members in components.values():
+        representative = min(members, key=case_sort_key)
+        for case_id in members:
+            result[case_id] = representative
+    return result
+
+
+def _hard_link_edges(
+    *,
+    analyses: Sequence[ProgramCaseAnalysis],
+    case_to_exact_circuit_class: Mapping[str, str],
+    role_preserving_isomorphic_exact_class_pairs: Sequence[tuple[str, str]],
+    certified_behavior_pairs: Sequence[tuple[str, str]],
+) -> tuple[dict[str, str], ...]:
+    edges: set[tuple[str, str, str]] = set()
+
+    def add_group(relation: str, members: Sequence[str]) -> None:
+        ordered = sorted(set(members), key=case_sort_key)
+        if not ordered:
+            return
+        for other in ordered[1:]:
+            edges.add((relation, ordered[0], other))
+
+    for members in template_groups(analyses).values():
+        add_group("source_template", members)
+    for members in skeleton_groups(analyses).values():
+        add_group("source_skeleton", members)
+    exact_members: dict[str, list[str]] = defaultdict(list)
+    for case_id, exact_class_id in case_to_exact_circuit_class.items():
+        exact_members[str(exact_class_id)].append(case_id)
+    for members in exact_members.values():
+        add_group("exact_promoted_circuit", members)
+    for (
+        left_exact_class,
+        right_exact_class,
+    ) in role_preserving_isomorphic_exact_class_pairs:
+        left_members = sorted(exact_members[str(left_exact_class)], key=case_sort_key)
+        right_members = sorted(exact_members[str(right_exact_class)], key=case_sort_key)
+        edges.add(
+            ("role_preserving_circuit_isomorphism", left_members[0], right_members[0])
+        )
+    for left_case_id, right_case_id in certified_behavior_pairs:
+        left, right = sorted((left_case_id, right_case_id), key=case_sort_key)
+        edges.add(("certified_behavior_zero", left, right))
+    return tuple(
+        {
+            "relation": relation,
+            "left_case_id": left_case_id,
+            "right_case_id": right_case_id,
+        }
+        for relation, left_case_id, right_case_id in sorted(
+            edges,
+            key=lambda edge: (
+                edge[0],
+                case_sort_key(edge[1]),
+                case_sort_key(edge[2]),
+            ),
+        )
+    )
+
+
+def _pair_similarity(
+    pairs: Mapping[str, BehaviorPairDistance],
+    left_case_id: str,
+    right_case_id: str,
+) -> float:
+    if left_case_id == right_case_id:
+        return 1.0
+    return float(pairs[_ordered_pair_id(left_case_id, right_case_id)].similarity)
+
+
+def _assign_leakage_groups_to_folds(
+    *,
+    trainval_groups: Mapping[str, Sequence[str]],
+    behavior_pairs: Mapping[str, BehaviorPairDistance],
+    n_folds: int,
+) -> tuple[tuple[str, ...], ...]:
+    trainval_case_ids = tuple(
+        sorted(
+            {case_id for members in trainval_groups.values() for case_id in members},
+            key=case_sort_key,
+        )
+    )
+    if len(trainval_groups) < n_folds:
+        raise ValueError(
+            f"Cannot build {n_folds} folds from {len(trainval_groups)} "
+            "groups of related cases."
+        )
+    group_soft_weight = {
+        group_id: sum(
+            _pair_similarity(behavior_pairs, left_case_id, right_case_id)
+            for left_case_id in sorted(trainval_groups[group_id], key=case_sort_key)
+            for right_case_id in trainval_case_ids
+            if right_case_id not in trainval_groups[group_id]
+        )
+        for group_id in trainval_groups
+    }
+    ordered_group_ids = sorted(
+        trainval_groups,
+        key=lambda group_id: (
+            -len(trainval_groups[group_id]),
+            -group_soft_weight[group_id],
+            case_sort_key(group_id),
+        ),
+    )
+    fold_groups: list[list[str]] = [[] for _ in range(n_folds)]
+    fold_cases: list[list[str]] = [[] for _ in range(n_folds)]
+    for group_id in ordered_group_ids:
+        group_cases = sorted(trainval_groups[group_id], key=case_sort_key)
+
+        def candidate_key(fold_index: int) -> tuple[float, ...]:
+            projected_counts = [len(cases) for cases in fold_cases]
+            projected_counts[fold_index] += len(group_cases)
+            within_similarity = sum(
+                _pair_similarity(behavior_pairs, left_case_id, right_case_id)
+                for left_case_id in group_cases
+                for right_case_id in fold_cases[fold_index]
+            )
+            return (
+                float(max(projected_counts) - min(projected_counts)),
+                float(projected_counts[fold_index]),
+                -within_similarity,
+                float(len(fold_groups[fold_index])),
+                float(fold_index),
+            )
+
+        selected_fold = min(range(n_folds), key=candidate_key)
+        fold_groups[selected_fold].append(group_id)
+        fold_cases[selected_fold].extend(group_cases)
+    return tuple(
+        tuple(sorted(group_ids, key=case_sort_key)) for group_ids in fold_groups
+    )
+
+
+def _folds_from_group_assignment(
+    *,
+    fold_group_ids: Sequence[Sequence[str]],
+    trainval_groups: Mapping[str, Sequence[str]],
+    analyses_by_case: Mapping[str, ProgramCaseAnalysis],
+) -> tuple[StructuralProgramFold, ...]:
+    folds: list[StructuralProgramFold] = []
+    for fold_index, val_group_ids in enumerate(fold_group_ids):
+        train_group_ids = tuple(
+            sorted(
+                {
+                    group_id
+                    for other_index, group_ids in enumerate(fold_group_ids)
+                    if other_index != fold_index
+                    for group_id in group_ids
+                },
+                key=case_sort_key,
+            )
+        )
+        val_group_ids_tuple = tuple(sorted(val_group_ids, key=case_sort_key))
+        val_case_ids = tuple(
+            sorted(
+                [
+                    case_id
+                    for group_id in val_group_ids_tuple
+                    for case_id in trainval_groups[group_id]
+                ],
+                key=case_sort_key,
+            )
+        )
+        train_case_ids = tuple(
+            sorted(
+                [
+                    case_id
+                    for group_id in train_group_ids
+                    for case_id in trainval_groups[group_id]
+                ],
+                key=case_sort_key,
+            )
+        )
+        folds.append(
+            StructuralProgramFold(
+                fold_index=fold_index,
+                train_case_ids=train_case_ids,
+                val_case_ids=val_case_ids,
+                train_group_ids=train_group_ids,
+                val_group_ids=val_group_ids_tuple,
+                diagnostics=_fold_diagnostics(
+                    train_case_ids=train_case_ids,
+                    val_case_ids=val_case_ids,
+                    train_group_ids=train_group_ids,
+                    val_group_ids=val_group_ids_tuple,
+                    analyses_by_case=analyses_by_case,
+                ),
+            )
+        )
+    return tuple(folds)
 
 
 def build_structural_program_split_manifest(
     analyses: Sequence[ProgramCaseAnalysis],
     *,
     exact_classes: Sequence[ExactCircuitClass],
-    held_out_skeleton_ids: Sequence[str] | None = None,
-    split_spec: Mapping[str, object] | None = None,
-    n_folds: int | None = None,
-    min_primitive_support_groups: int | None = None,
-    require_test_cases: bool = True,
+    split_spec: Mapping[str, object],
+    behavior_distance_report: BehaviorDistanceReport,
 ) -> StructuralProgramSplitManifest:
-    """Build the structural split from staged case-id analyses."""
-    resolved_n_folds = int(
-        n_folds
-        if n_folds is not None
-        else split_spec.get("n_folds", 10) if split_spec is not None else 10
-    )
-    resolved_min_primitive_support_groups = int(
-        min_primitive_support_groups
-        if min_primitive_support_groups is not None
-        else (
-            split_spec.get("min_primitive_support_groups", 2)
-            if split_spec is not None
-            else 2
+    """Build the held-out cases and grouped cross-validation folds from precomputed analyses."""
+    (
+        resolved_split_spec,
+        test_case_ids,
+        dropped_case_ids,
+    ) = _validated_split_spec(split_spec)
+    dropped_case_reason = str(resolved_split_spec.get("dropped_case_reason", ""))
+    expected_case_ids = retained_case_ids(dropped_case_ids)
+    expected_case_set = set(expected_case_ids)
+    n_expected_cases = len(expected_case_ids)
+    analysis_case_ids = [analysis.case_id for analysis in analyses]
+    if (
+        len(analysis_case_ids) != n_expected_cases
+        or len(set(analysis_case_ids)) != n_expected_cases
+        or set(analysis_case_ids) != expected_case_set
+    ):
+        raise ValueError(
+            "Expected program analyses for the 114 InterpBench and AdditionalTracrBench "
+            "cases minus the "
+            f"{len(dropped_case_ids)} dropped cases."
         )
-    )
-    if resolved_n_folds <= 1:
-        raise ValueError("Structural grouped CV requires at least two folds.")
-    held_out_selector_case_ids: tuple[str, ...] = ()
-    held_out_family_names: tuple[str, ...] = ()
-    if split_spec is not None:
-        with progress_stage(
-            "structural split resolve selectors",
-            details=f"n_analyses={len(analyses)}",
-        ):
-            (
-                resolved_spec_skeleton_ids,
-                held_out_selector_case_ids,
-                held_out_family_names,
-            ) = _resolve_split_spec_targets(
-                analyses,
-                split_spec=split_spec,
-            )
-    else:
-        resolved_spec_skeleton_ids = ()
-    held_out_skeletons = set(resolved_spec_skeleton_ids)
-    if held_out_skeleton_ids is not None:
-        held_out_skeletons.update(str(skeleton_id) for skeleton_id in held_out_skeleton_ids)
-    if not held_out_skeletons:
-        raise ValueError("Expected at least one held-out skeleton ID.")
-
     analyses_by_case = {analysis.case_id: analysis for analysis in analyses}
+    if set(behavior_distance_report.cases) != expected_case_set:
+        raise ValueError(
+            "Behavior distance report does not cover exactly the cases that are not dropped."
+        )
+    expected_pair_count = n_expected_cases * (n_expected_cases - 1) // 2
+    if (
+        len(behavior_distance_report.pairs) != expected_pair_count
+        or len(behavior_distance_report.prefix_pairs) != expected_pair_count
+    ):
+        raise ValueError(
+            "Expected the behavior distance report to contain "
+            f"{expected_pair_count} case pairs."
+        )
+    behavior_spec = resolved_split_spec["behavior_distance"]
+    assert isinstance(behavior_spec, Mapping)
+    if (
+        behavior_distance_report.seed != int(behavior_spec["seed"])
+        or behavior_distance_report.sample_size != BEHAVIOR_DISTANCE_SAMPLE_SIZE
+        or behavior_distance_report.stability_prefix_size
+        != BEHAVIOR_DISTANCE_STABILITY_PREFIX_SIZE
+        or behavior_distance_report.family_wise_alpha
+        != BEHAVIOR_DISTANCE_FAMILY_WISE_ALPHA
+    ):
+        raise ValueError(
+            "Behavior distance report does not match the split specification."
+        )
+
     case_to_template_group = {
-        analysis.case_id: analysis.template_hash
-        for analysis in analyses
+        analysis.case_id: analysis.template_hash for analysis in analyses
     }
     case_to_skeleton_group = {
-        analysis.case_id: analysis.skeleton_hash
-        for analysis in analyses
+        analysis.case_id: analysis.skeleton_hash for analysis in analyses
     }
-    with progress_stage(
-        "structural split exact-class ids",
-        details=f"n_exact_classes={len(exact_classes)}",
-    ):
-        case_to_exact_circuit_class = exact_class_group_ids(exact_classes)
-    with progress_stage(
-        "structural split unlabeled isomorphism",
-        details=f"n_exact_classes={len(exact_classes)}",
-    ):
-        unlabeled_isomorphic_matches = find_unlabeled_isomorphic_matches(exact_classes)
-    role_preserving_isomorphic_exact_class_pairs = tuple(
+    held_out_skeleton_ids = tuple(
+        sorted({case_to_skeleton_group[case_id] for case_id in test_case_ids})
+    )
+    case_to_exact_circuit_class = exact_class_group_ids(exact_classes)
+    if set(case_to_exact_circuit_class) != expected_case_set:
+        raise ValueError(
+            "Exact circuit classes do not cover exactly the cases that are not dropped."
+        )
+    unlabeled_isomorphic_matches = find_unlabeled_isomorphic_matches(exact_classes)
+    role_preserving_pairs = tuple(
         sorted(
             {
                 tuple(
@@ -1176,451 +1515,602 @@ def build_structural_program_split_manifest(
                             str(match.left_representative),
                             str(match.right_representative),
                         ),
-                        key=_case_sort_key,
+                        key=case_sort_key,
                     )
                 )
                 for match in unlabeled_isomorphic_matches
                 if match.role_preserving_isomorphic
             },
-            key=lambda pair: (_case_sort_key(pair[0]), _case_sort_key(pair[1])),
+            key=lambda pair: (case_sort_key(pair[0]), case_sort_key(pair[1])),
         )
     )
-    with progress_stage(
-        "structural split leakage groups",
-        details=f"n_analyses={len(analyses)}",
-    ):
-        case_to_leakage_group = build_leakage_group_ids(
-            analyses,
-            case_to_exact_circuit_class=case_to_exact_circuit_class,
-            role_preserving_isomorphic_exact_class_pairs=role_preserving_isomorphic_exact_class_pairs,
-        )
+    certified_behavior_pairs = _certified_behavior_pairs(behavior_distance_report)
+    case_to_behavior_group = _behavior_group_ids(
+        analysis_case_ids,
+        certified_behavior_pairs,
+    )
+    case_to_leakage_group = build_leakage_group_ids(
+        analyses,
+        case_to_exact_circuit_class=case_to_exact_circuit_class,
+        role_preserving_isomorphic_exact_class_pairs=role_preserving_pairs,
+        certified_behavior_pairs=certified_behavior_pairs,
+    )
+    hard_link_edges = _hard_link_edges(
+        analyses=analyses,
+        case_to_exact_circuit_class=case_to_exact_circuit_class,
+        role_preserving_isomorphic_exact_class_pairs=role_preserving_pairs,
+        certified_behavior_pairs=certified_behavior_pairs,
+    )
 
-    test_case_ids = tuple(
-        sorted(
-            [
-                analysis.case_id
-                for analysis in analyses
-                if analysis.source == "original"
-                and not is_non_rasp_interpbench_case(analysis.case_id)
-                and analysis.skeleton_hash in held_out_skeletons
-            ],
-            key=_case_sort_key,
-        )
-    )
-    if require_test_cases and not test_case_ids:
-        raise ValueError(
-            "Held-out structural selection produced no original InterpBench test cases."
-        )
-    held_out_test_leakage_group_ids = {
-        case_to_leakage_group[case_id]
-        for case_id in test_case_ids
+    held_out_leakage_group_ids = {
+        case_to_leakage_group[case_id] for case_id in test_case_ids
     }
     excluded_case_ids = tuple(
         sorted(
             [
-                analysis.case_id
-                for analysis in analyses
-                if analysis.case_id not in test_case_ids
-                and (
-                    analysis.skeleton_hash in held_out_skeletons
-                    or case_to_leakage_group[analysis.case_id] in held_out_test_leakage_group_ids
-                )
+                case_id
+                for case_id in expected_case_ids
+                if case_id not in test_case_ids
+                and case_to_leakage_group[case_id] in held_out_leakage_group_ids
             ],
-            key=_case_sort_key,
+            key=case_sort_key,
         )
     )
     trainval_case_ids = tuple(
-        sorted(
-            [
-                analysis.case_id
-                for analysis in analyses
-                if analysis.case_id not in test_case_ids
-                and analysis.case_id not in excluded_case_ids
-            ],
-            key=_case_sort_key,
-        )
+        case_id
+        for case_id in expected_case_ids
+        if case_id not in test_case_ids and case_id not in excluded_case_ids
     )
     if not trainval_case_ids:
-        raise ValueError("Structural split removed every case from the train/val pool.")
-
+        raise ValueError(
+            "Excluding cases related to held-out cases removed every cross-validation case."
+        )
     trainval_groups: dict[str, list[str]] = defaultdict(list)
     for case_id in trainval_case_ids:
         trainval_groups[case_to_leakage_group[case_id]].append(case_id)
-    ordered_group_ids = sorted(
-        trainval_groups,
-        key=lambda group_id: (
-            -len(trainval_groups[group_id]),
-            _case_sort_key(group_id),
-        ),
+
+    full_assignment = _assign_leakage_groups_to_folds(
+        trainval_groups=trainval_groups,
+        behavior_pairs=behavior_distance_report.pairs,
+        n_folds=5,
     )
-    if len(ordered_group_ids) < resolved_n_folds:
-        raise ValueError(
-            f"Cannot build {resolved_n_folds}-fold structural CV from only {len(ordered_group_ids)} leakage groups."
+    prefix_assignment = _assign_leakage_groups_to_folds(
+        trainval_groups=trainval_groups,
+        behavior_pairs=behavior_distance_report.prefix_pairs,
+        n_folds=5,
+    )
+    if prefix_assignment != full_assignment:
+        raise RuntimeError(
+            "Fold assignment differs between the first 4,096 and all 8,192 "
+            "behavior samples. Increase the sample size."
         )
-
-    fold_group_ids: list[list[str]] = [[] for _ in range(resolved_n_folds)]
-    fold_case_counts = [0 for _ in range(resolved_n_folds)]
-    for group_id in ordered_group_ids:
-        fold_index = min(
-            range(resolved_n_folds),
-            key=lambda index: (
-                len(fold_group_ids[index]),
-                fold_case_counts[index],
-                index,
-            ),
-        )
-        fold_group_ids[fold_index].append(group_id)
-        fold_case_counts[fold_index] += len(trainval_groups[group_id])
-
-    folds: list[StructuralProgramFold] = []
-    with progress_stage(
-        "structural split folds",
-        details=f"n_folds={resolved_n_folds}",
-    ):
-        for fold_index, val_group_ids in enumerate(fold_group_ids):
-            train_group_ids = [
-                group_id
-                for other_index, bucket in enumerate(fold_group_ids)
-                if other_index != fold_index
-                for group_id in bucket
-            ]
-            val_case_ids = tuple(
-                sorted(
-                    [
-                        case_id
-                        for group_id in val_group_ids
-                        for case_id in trainval_groups[group_id]
-                    ],
-                    key=_case_sort_key,
-                )
-            )
-            train_case_ids = tuple(
-                sorted(
-                    [
-                        case_id
-                        for group_id in train_group_ids
-                        for case_id in trainval_groups[group_id]
-                    ],
-                    key=_case_sort_key,
-                )
-            )
-            folds.append(
-                StructuralProgramFold(
-                    fold_index=int(fold_index),
-                    train_case_ids=train_case_ids,
-                    val_case_ids=val_case_ids,
-                    train_group_ids=tuple(sorted(train_group_ids, key=_case_sort_key)),
-                    val_group_ids=tuple(sorted(val_group_ids, key=_case_sort_key)),
-                    diagnostics=_fold_diagnostics(
-                        train_case_ids=train_case_ids,
-                        val_case_ids=val_case_ids,
-                        train_group_ids=train_group_ids,
-                        val_group_ids=val_group_ids,
-                        analyses_by_case=analyses_by_case,
-                    ),
-                )
-            )
-
-    with progress_stage(
-        "structural split primitive coverage",
-        details=f"n_trainval_cases={len(trainval_case_ids)}",
-    ):
-        case_to_primitive_seen = _primitive_seen_flags(
-            analyses=analyses,
-            trainval_case_ids=trainval_case_ids,
-            case_to_leakage_group=case_to_leakage_group,
-            min_support_groups=resolved_min_primitive_support_groups,
-        )
+    fold_assignment_stability = {
+        "applicable": True,
+        "prefix_sample_count": BEHAVIOR_DISTANCE_STABILITY_PREFIX_SIZE,
+        "full_sample_count": BEHAVIOR_DISTANCE_SAMPLE_SIZE,
+        "ordered_group_membership_equal": True,
+        "ordered_fold_group_ids": [list(group_ids) for group_ids in full_assignment],
+    }
+    folds = _folds_from_group_assignment(
+        fold_group_ids=full_assignment,
+        trainval_groups=trainval_groups,
+        analyses_by_case=analyses_by_case,
+    )
+    min_support_groups = int(resolved_split_spec.get("min_primitive_support_groups", 2))
+    case_to_primitive_seen = _primitive_seen_flags(
+        analyses=analyses,
+        trainval_case_ids=trainval_case_ids,
+        case_to_leakage_group=case_to_leakage_group,
+        min_support_groups=min_support_groups,
+    )
+    behavior_groups: dict[str, list[str]] = defaultdict(list)
+    for case_id, group_id in case_to_behavior_group.items():
+        behavior_groups[group_id].append(case_id)
+    behaviorally_equivalent_case_groups = [
+        sorted(members, key=case_sort_key)
+        for members in behavior_groups.values()
+        if len(members) > 1
+    ]
+    behaviorally_equivalent_case_groups.sort(
+        key=lambda members: tuple(case_sort_key(case_id) for case_id in members)
+    )
+    behavior_record = behavior_distance_report.to_dict()
     diagnostics = {
-        "n_cases": len(analyses),
+        "protocol": "fixed_held_out_plus_behavior_weighted_five_fold_cv",
+        "identity_schema": "interpbench_corrected_program_split/v4",
+        "split_spec_name": str(resolved_split_spec.get("name", "")),
+        "split_spec_version": int(resolved_split_spec.get("version", 0)),
+        "split_spec_sha256": hashlib.sha256(
+            json.dumps(
+                resolved_split_spec,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest(),
+        "canonicalizer_version": STRUCTURAL_SPLIT_CANONICALIZER_VERSION,
+        "n_cases": n_expected_cases,
+        "n_published_original_cases": sum(
+            1 for case_id in expected_case_ids if _is_original_case(case_id)
+        ),
+        "n_courtney_cases": sum(
+            1 for case_id in expected_case_ids if not _is_original_case(case_id)
+        ),
+        "n_dropped_cases": len(dropped_case_ids),
         "n_trainval_cases": len(trainval_case_ids),
         "n_test_cases": len(test_case_ids),
         "n_excluded_cases": len(excluded_case_ids),
         "n_exact_circuit_classes": len(exact_classes),
-        "n_unlabeled_isomorphic_exact_class_pairs": len(unlabeled_isomorphic_matches),
-        "n_role_preserving_isomorphic_exact_class_pairs": len(
-            role_preserving_isomorphic_exact_class_pairs
+        "n_role_preserving_isomorphic_exact_class_pairs": len(role_preserving_pairs),
+        "n_certified_behavior_zero_pairs": len(certified_behavior_pairs),
+        "behaviorally_equivalent_case_groups": behaviorally_equivalent_case_groups,
+        "held_out_test_leakage_group_ids": sorted(
+            held_out_leakage_group_ids,
+            key=case_sort_key,
         ),
-        "n_trainval_leakage_groups": len(trainval_groups),
+        "role_preserving_isomorphic_exact_class_pairs": [
+            list(pair) for pair in role_preserving_pairs
+        ],
+        "fold_assignment_stability": fold_assignment_stability,
+        "fold_assignment_continuity": {
+            "strategy": FOLD_ASSIGNMENT_BEHAVIOR_BALANCED,
+            "reference": "",
+            "reference_case_count": 0,
+            "reference_trainval_case_count": 0,
+            "reference_preserved_case_ids": [],
+            "reference_moved_cases": [],
+            "reference_non_trainval_case_ids": [],
+            "new_trainval_case_ids": list(trainval_case_ids),
+        },
+        "fold_val_group_counts": [len(group_ids) for group_ids in full_assignment],
+        "fold_val_case_counts": [len(fold.val_case_ids) for fold in folds],
         "trainval_source_counts": _source_counts(trainval_case_ids, analyses_by_case),
         "test_source_counts": _source_counts(test_case_ids, analyses_by_case),
         "excluded_source_counts": _source_counts(excluded_case_ids, analyses_by_case),
-        "test_seen_primitive_case_count": int(
-            sum(1 for case_id in test_case_ids if case_to_primitive_seen[case_id])
-        ),
-        "test_unseen_primitive_case_count": int(
-            sum(1 for case_id in test_case_ids if not case_to_primitive_seen[case_id])
-        ),
-        "fold_val_group_counts": [len(bucket) for bucket in fold_group_ids],
-        "fold_val_case_counts": fold_case_counts,
-        "held_out_test_leakage_group_ids": sorted(
-            held_out_test_leakage_group_ids,
-            key=_case_sort_key,
-        ),
-        "role_preserving_isomorphic_exact_class_pairs": [
-            list(pair) for pair in role_preserving_isomorphic_exact_class_pairs
-        ],
-        "excluded_case_ids": list(excluded_case_ids),
-        "held_out_selector_case_ids": list(held_out_selector_case_ids),
-        "held_out_family_names": list(held_out_family_names),
-        "split_spec_name": (
-            str(split_spec.get("name", ""))
-            if split_spec is not None
-            else ""
-        ),
-        "split_spec_version": (
-            int(split_spec.get("version", 0))
-            if split_spec is not None and split_spec.get("version") is not None
-            else 0
-        ),
-        "canonicalizer_version": STRUCTURAL_SPLIT_CANONICALIZER_VERSION,
     }
-    return StructuralProgramSplitManifest(
+    manifest = StructuralProgramSplitManifest(
         benchmark="interpbench",
-        version=1,
-        n_folds=int(resolved_n_folds),
+        version=STRUCTURAL_SPLIT_RECORD_VERSION,
+        n_folds=5,
         trainval_case_ids=trainval_case_ids,
         test_case_ids=test_case_ids,
         excluded_case_ids=excluded_case_ids,
-        held_out_skeleton_ids=tuple(sorted(held_out_skeletons)),
+        held_out_skeleton_ids=held_out_skeleton_ids,
         case_to_template_group=case_to_template_group,
         case_to_skeleton_group=case_to_skeleton_group,
         case_to_exact_circuit_class=case_to_exact_circuit_class,
+        case_to_behavior_group=case_to_behavior_group,
         case_to_leakage_group=case_to_leakage_group,
         case_to_primitive_seen=case_to_primitive_seen,
-        folds=tuple(folds),
+        hard_link_edges=hard_link_edges,
+        behavior_distance=behavior_record,
+        folds=folds,
         diagnostics=diagnostics,
+        dropped_case_ids=dropped_case_ids,
+        dropped_case_reason=dropped_case_reason,
+    )
+    return replace(
+        manifest,
+        split_identity_sha256=structural_program_split_record_identity_sha256(
+            manifest.to_dict()
+        ),
     )
 
 
-def build_feature_bank_structural_program_split_manifest(
-    layout: FeatureBankLayout,
-    *,
-    benchmark: str = "interpbench",
-    case_ids: Sequence[str] | None = None,
-    allow_missing_feature_bank_case_ids: bool = False,
-    data_root: Path | None = None,
-    held_out_skeleton_ids: Sequence[str] | None = None,
-    split_spec: Mapping[str, object] | None = None,
-    n_folds: int | None = None,
-    min_primitive_support_groups: int | None = None,
-    require_test_cases: bool = True,
-) -> StructuralProgramSplitManifest:
-    """Build the structural split over the cases one cached bank contains.
-
-    The bank decides which cases a run can use, but not how they group: leakage
-    control reads the staged ground-truth circuits, since the cached payloads
-    describe the full model graph rather than the circuit.
-    With ``allow_missing_feature_bank_case_ids``, the case universe stays fixed
-    and uncached cases recover their node inventories from the staged
-    artifacts, so relaxing cache availability does not quietly shrink the split.
-    """
-    resolved_split_spec = split_spec
-    if resolved_split_spec is None and held_out_skeleton_ids is None:
-        resolved_split_spec = load_structural_split_spec(default_structural_split_spec_path())
-    if benchmark != "interpbench":
-        raise ValueError(
-            "The maintained structural split builder only supports benchmark='interpbench'."
-        )
-    available_case_ids = [
-        str(manifest.case_id)
-        for manifest in sorted(
-            list_feature_bank_manifests(layout, benchmark=benchmark),
-            key=lambda manifest: _case_sort_key(manifest.case_id),
-        )
-    ]
-    requested_case_ids = (
-        [str(case_id) for case_id in case_ids]
-        if case_ids is not None
-        else available_case_ids
-    )
-    if not requested_case_ids:
-        raise ValueError("Feature-bank structural split received no available case IDs.")
-    available_case_id_set = set(available_case_ids)
-    missing_feature_bank_case_ids = [
-        case_id
-        for case_id in requested_case_ids
-        if case_id not in available_case_id_set
-    ]
-    if missing_feature_bank_case_ids and not allow_missing_feature_bank_case_ids:
-        preview = ", ".join(missing_feature_bank_case_ids[:8])
-        if len(missing_feature_bank_case_ids) > 8:
-            preview += ", ..."
-        raise ValueError(
-            "Feature-bank structural split is missing required cached cases: "
-            f"{preview}."
-        )
-    analysis_case_ids = [
-        case_id
-        for case_id in requested_case_ids
-        if not is_non_rasp_interpbench_case(case_id)
-    ]
-    if not analysis_case_ids:
-        raise ValueError("Expected at least one non-IOI feature-bank case for the structural split.")
-    resolved_data_root = data_root
-    if resolved_data_root is None:
-        inferred_data_root = layout.root.parent.parent
-        if (inferred_data_root / "interpbench").exists():
-            resolved_data_root = inferred_data_root
-    with progress_stage(
-        "feature-bank structural split exact node recovery",
-        details=f"n_cases={len(analysis_case_ids)}",
+def _record_case_tuple(record: Mapping[str, object], key: str) -> tuple[str, ...]:
+    raw = record.get(key)
+    if not isinstance(raw, list) or any(not isinstance(value, str) for value in raw):
+        raise TypeError(f"Split record {key} must be a list of strings.")
+    values = tuple(raw)
+    if len(values) != len(set(values)) or values != tuple(
+        sorted(values, key=case_sort_key)
     ):
-        cases = load_staged_circuit_cases(
-            data_root=resolved_data_root,
-            include_case_ids=analysis_case_ids,
-            recover_exact_nodes=True,
-        )
-    available_staged_case_ids = {case.case_id for case in cases}
-    missing_staged_case_ids = [
-        case_id for case_id in analysis_case_ids if case_id not in available_staged_case_ids
-    ]
-    if missing_staged_case_ids:
-        preview = ", ".join(missing_staged_case_ids[:8])
-        if len(missing_staged_case_ids) > 8:
-            preview += ", ..."
+        raise ValueError(f"Split record {key} must be unique and in case list order.")
+    return values
+
+
+def _record_string_map(
+    record: Mapping[str, object],
+    key: str,
+    *,
+    expected_case_ids: set[str],
+) -> dict[str, str]:
+    raw = record.get(key)
+    if not isinstance(raw, Mapping):
+        raise TypeError(f"Split record {key} must be a mapping.")
+    result = dict(raw)
+    if set(result) != expected_case_ids or any(
+        not isinstance(case_id, str) or not isinstance(value, str)
+        for case_id, value in result.items()
+    ):
         raise ValueError(
-            "Structural split requires staged ground-truth circuits for these feature-bank "
-            f"cases, but their edges.pkl artifacts are missing: {preview}."
+            f"Split record {key} must map every case that is not dropped to a string."
         )
-    exact_classes = build_exact_circuit_classes(cases)
-    analyses = analyze_interpbench_cases(analysis_case_ids)
-    return build_structural_program_split_manifest(
-        analyses,
-        exact_classes=exact_classes,
+    return result
+
+
+def validate_structural_program_split_record(
+    record: Mapping[str, object],
+    *,
+    split_spec: Mapping[str, object] | None = None,
+) -> StructuralProgramSplitManifest:
+    """Validate a split record against the split specification and return it as a manifest.
+
+    The partitions must be disjoint and cover the cases that are not dropped.
+    Together with the dropped cases, they must cover all cases.
+    The held-out and dropped cases must match the specification.
+    Each cross-validation case must be validation data in exactly one fold, and no fold may split a group of related cases.
+    The SHA-256 identifiers of the record and the specification must match, and so must ``canonicalizer_version``.
+    The function does not recompute the groups or the behavior distances.
+    """
+    expected_keys = {
+        "benchmark",
+        "version",
+        "n_folds",
+        "trainval_case_ids",
+        "test_case_ids",
+        "excluded_case_ids",
+        "dropped_case_ids",
+        "dropped_case_reason",
+        "held_out_skeleton_ids",
+        "case_to_template_group",
+        "case_to_skeleton_group",
+        "case_to_exact_circuit_class",
+        "case_to_behavior_group",
+        "case_to_leakage_group",
+        "case_to_primitive_seen",
+        "hard_link_edges",
+        "behavior_distance",
+        "folds",
+        "split_identity_sha256",
+        "diagnostics",
+    }
+    if set(record) != expected_keys:
+        missing = sorted(expected_keys - set(record))
+        extra = sorted(set(record) - expected_keys)
+        raise ValueError(
+            f"Split record has the wrong fields: missing={missing}, extra={extra}."
+        )
+    if (
+        record.get("benchmark") != "interpbench"
+        or record.get("version") != STRUCTURAL_SPLIT_RECORD_VERSION
+        or record.get("n_folds") != 5
+    ):
+        raise ValueError(
+            "Split record must be InterpBench version "
+            f"{STRUCTURAL_SPLIT_RECORD_VERSION} with five folds."
+        )
+
+    trainval_case_ids = _record_case_tuple(record, "trainval_case_ids")
+    test_case_ids = _record_case_tuple(record, "test_case_ids")
+    excluded_case_ids = _record_case_tuple(record, "excluded_case_ids")
+    dropped_case_ids = _record_case_tuple(record, "dropped_case_ids")
+    dropped_case_reason = record.get("dropped_case_reason")
+    if not isinstance(dropped_case_reason, str):
+        raise TypeError("Split record dropped_case_reason must be a string.")
+    (
+        resolved_split_spec,
+        expected_test_case_ids,
+        expected_dropped_case_ids,
+    ) = _validated_split_spec(
+        load_structural_split_spec() if split_spec is None else split_spec
+    )
+    if dropped_case_ids != expected_dropped_case_ids:
+        raise ValueError("Split record dropped cases differ from the specification.")
+    original_case_ids, additional_case_ids = canonical_interpbench_case_ids_by_source(
+        include_ioi=False
+    )
+    canonical_case_set = {*original_case_ids, *additional_case_ids}
+    expected_case_ids = retained_case_ids(dropped_case_ids)
+    expected_case_set = set(expected_case_ids)
+    partitions = (set(trainval_case_ids), set(test_case_ids), set(excluded_case_ids))
+    if any(
+        left & right
+        for index, left in enumerate(partitions)
+        for right in partitions[index + 1 :]
+    ):
+        raise ValueError(
+            "The cross-validation, held-out, and excluded case sets overlap."
+        )
+    dropped_case_set = set(dropped_case_ids)
+    if dropped_case_set & set().union(*partitions):
+        raise ValueError(
+            "A dropped case cannot also be a cross-validation, held-out, or excluded case."
+        )
+    if set().union(*partitions) != expected_case_set:
+        raise ValueError(
+            "Split record partitions do not cover exactly the cases that are not dropped."
+        )
+    if dropped_case_set | set().union(*partitions) != canonical_case_set:
+        raise ValueError(
+            "Split record partitions plus dropped cases do not cover the case list."
+        )
+    if test_case_ids != expected_test_case_ids:
+        raise ValueError("Split record held-out cases differ from the specification.")
+
+    case_to_template_group = _record_string_map(
+        record, "case_to_template_group", expected_case_ids=expected_case_set
+    )
+    case_to_skeleton_group = _record_string_map(
+        record, "case_to_skeleton_group", expected_case_ids=expected_case_set
+    )
+    case_to_exact_circuit_class = _record_string_map(
+        record, "case_to_exact_circuit_class", expected_case_ids=expected_case_set
+    )
+    case_to_behavior_group = _record_string_map(
+        record, "case_to_behavior_group", expected_case_ids=expected_case_set
+    )
+    case_to_leakage_group = _record_string_map(
+        record, "case_to_leakage_group", expected_case_ids=expected_case_set
+    )
+    raw_primitive_seen = record.get("case_to_primitive_seen")
+    if not isinstance(raw_primitive_seen, Mapping):
+        raise TypeError("Split record case_to_primitive_seen must be a mapping.")
+    case_to_primitive_seen = dict(raw_primitive_seen)
+    if set(case_to_primitive_seen) != expected_case_set or any(
+        not isinstance(value, bool) for value in case_to_primitive_seen.values()
+    ):
+        raise ValueError(
+            "Split record must contain one Boolean primitive flag per case."
+        )
+
+    raw_held_out_skeleton_ids = record.get("held_out_skeleton_ids")
+    if not isinstance(raw_held_out_skeleton_ids, list) or any(
+        not isinstance(value, str) for value in raw_held_out_skeleton_ids
+    ):
+        raise TypeError("Split record held_out_skeleton_ids must be strings.")
+    held_out_skeleton_ids = tuple(raw_held_out_skeleton_ids)
+
+    raw_folds = record.get("folds")
+    if not isinstance(raw_folds, list) or len(raw_folds) != 5:
+        raise ValueError("Split record must contain exactly five folds.")
+    folds: list[StructuralProgramFold] = []
+    val_occurrences: Counter[str] = Counter()
+    trainval_set = set(trainval_case_ids)
+    trainval_group_ids = {
+        case_to_leakage_group[case_id] for case_id in trainval_case_ids
+    }
+    for expected_index, raw_fold in enumerate(raw_folds):
+        if not isinstance(raw_fold, Mapping):
+            raise TypeError("Every fold must be a mapping.")
+        if set(raw_fold) != {
+            "fold_index",
+            "train_case_ids",
+            "val_case_ids",
+            "train_group_ids",
+            "val_group_ids",
+            "diagnostics",
+        }:
+            raise ValueError("Fold has the wrong fields.")
+        if raw_fold.get("fold_index") != expected_index:
+            raise ValueError("Fold indices must be ordered zero through four.")
+        train_ids = _record_case_tuple(raw_fold, "train_case_ids")
+        val_ids = _record_case_tuple(raw_fold, "val_case_ids")
+        train_groups = _record_case_tuple(raw_fold, "train_group_ids")
+        val_groups = _record_case_tuple(raw_fold, "val_group_ids")
+        if (
+            set(train_ids) & set(val_ids)
+            or set(train_ids) | set(val_ids) != trainval_set
+        ):
+            raise ValueError("Fold does not partition the cross-validation cases.")
+        expected_val_groups = {case_to_leakage_group[case_id] for case_id in val_ids}
+        expected_train_groups = {
+            case_to_leakage_group[case_id] for case_id in train_ids
+        }
+        if (
+            set(val_groups) != expected_val_groups
+            or set(train_groups) != expected_train_groups
+            or set(val_groups) & set(train_groups)
+            or set(val_groups) | set(train_groups) != trainval_group_ids
+        ):
+            raise ValueError("Fold splits or mislabels a group of related cases.")
+        val_occurrences.update(val_ids)
+        fold_diagnostics = raw_fold.get("diagnostics")
+        if not isinstance(fold_diagnostics, Mapping):
+            raise TypeError("The fold's diagnostics field must be a mapping.")
+        folds.append(
+            StructuralProgramFold(
+                fold_index=expected_index,
+                train_case_ids=train_ids,
+                val_case_ids=val_ids,
+                train_group_ids=train_groups,
+                val_group_ids=val_groups,
+                diagnostics=dict(fold_diagnostics),
+            )
+        )
+    if set(val_occurrences) != trainval_set or any(
+        count != 1 for count in val_occurrences.values()
+    ):
+        raise ValueError(
+            "Every cross-validation case must be validation data in exactly one fold."
+        )
+
+    behavior_distance = record.get("behavior_distance")
+    hard_link_edges = record.get("hard_link_edges")
+    diagnostics = record.get("diagnostics")
+    split_identity = record.get("split_identity_sha256")
+    if (
+        not isinstance(behavior_distance, Mapping)
+        or not isinstance(hard_link_edges, list)
+        or any(not isinstance(edge, Mapping) for edge in hard_link_edges)
+        or not isinstance(diagnostics, Mapping)
+        or not isinstance(split_identity, str)
+    ):
+        raise TypeError(
+            "Split record must contain behavior_distance, hard_link_edges, "
+            "diagnostics, and split_identity_sha256."
+        )
+    expected_identity = structural_program_split_record_identity_sha256(record)
+    if split_identity != expected_identity:
+        raise ValueError(
+            "Split record split_identity_sha256 does not match its contents."
+        )
+    expected_split_spec_sha256 = hashlib.sha256(
+        json.dumps(
+            resolved_split_spec,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    if (
+        diagnostics.get("identity_schema") != "interpbench_corrected_program_split/v4"
+        or diagnostics.get("split_spec_name")
+        != str(resolved_split_spec.get("name", ""))
+        or diagnostics.get("split_spec_version") != STRUCTURAL_SPLIT_SPEC_VERSION
+        or diagnostics.get("split_spec_sha256") != expected_split_spec_sha256
+        or diagnostics.get("canonicalizer_version")
+        != STRUCTURAL_SPLIT_CANONICALIZER_VERSION
+    ):
+        raise ValueError(
+            "Split record was not built from the current split specification "
+            "and canonicalizer_version."
+        )
+    return StructuralProgramSplitManifest(
+        benchmark="interpbench",
+        version=STRUCTURAL_SPLIT_RECORD_VERSION,
+        n_folds=5,
+        trainval_case_ids=trainval_case_ids,
+        test_case_ids=test_case_ids,
+        excluded_case_ids=excluded_case_ids,
         held_out_skeleton_ids=held_out_skeleton_ids,
-        split_spec=resolved_split_spec,
-        n_folds=n_folds,
-        min_primitive_support_groups=min_primitive_support_groups,
-        require_test_cases=require_test_cases,
+        case_to_template_group=case_to_template_group,
+        case_to_skeleton_group=case_to_skeleton_group,
+        case_to_exact_circuit_class=case_to_exact_circuit_class,
+        case_to_behavior_group=case_to_behavior_group,
+        case_to_leakage_group=case_to_leakage_group,
+        case_to_primitive_seen=case_to_primitive_seen,
+        hard_link_edges=tuple(dict(edge) for edge in hard_link_edges),
+        behavior_distance=dict(behavior_distance),
+        folds=tuple(folds),
+        diagnostics=dict(diagnostics),
+        dropped_case_ids=dropped_case_ids,
+        dropped_case_reason=dropped_case_reason,
+        split_identity_sha256=split_identity,
     )
 
 
-@functools.lru_cache(maxsize=32)
+def _load_official_ground_truth_circuit_cases(
+    case_ids: Sequence[str],
+) -> list[CircuitCase]:
+    """Build the ground-truth circuit of each case with InterpBench's evaluation code."""
+    from mi.data.interpbench import load_interpbench_task
+    from mi.data.interpbench_case_adapter import load_interpbench_benchmark_case
+    from mi.evaluation.official_interpbench_api import (
+        load_official_interpbench_structural_api,
+    )
+    from mi.evaluation.official_interpbench_evaluation import (
+        build_official_interpbench_ground_truth_circuits,
+    )
+
+    api = load_official_interpbench_structural_api()
+    result: list[CircuitCase] = []
+    for case_id in sorted({str(case_id) for case_id in case_ids}, key=case_sort_key):
+        task = load_interpbench_task(case_id, device="cpu")
+        benchmark_case = load_interpbench_benchmark_case(
+            case_id,
+            task=task,
+        )
+        get_correspondence = getattr(benchmark_case, "get_correspondence", None)
+        get_ll_gt_circuit = getattr(benchmark_case, "get_ll_gt_circuit", None)
+        if not callable(get_correspondence) or not callable(get_ll_gt_circuit):
+            raise TypeError(
+                f"Case {case_id!r} lacks get_correspondence or get_ll_gt_circuit, "
+                "which InterpBench's evaluation requires."
+            )
+        full_circuit, gt_circuit = build_official_interpbench_ground_truth_circuits(
+            case=benchmark_case,
+            ll_model=task.model,
+            hl_ll_corr=get_correspondence(same_size=False),
+            api=api,
+        )
+        prepared_full = api.prepare_circuit_for_evaluation(full_circuit)
+        prepared_gt = api.prepare_circuit_for_evaluation(gt_circuit)
+        if not set(prepared_gt.edges).issubset(set(prepared_full.edges)):
+            raise ValueError(
+                f"Ground-truth circuit of case {case_id!r} has edges outside its full circuit."
+            )
+        source = resolve_interpbench_case_source(case_id)
+        program_name = (
+            ADDITIONAL_TRACRBENCH_CASE_ID_TO_TASK_NAME[case_id]
+            if source == "courtney"
+            else f"case_{case_id}"
+        )
+        result.append(
+            CircuitCase(
+                case_id=case_id,
+                source="new" if source == "courtney" else "original",
+                program_name=program_name,
+                edges=tuple(
+                    sorted((str(left), str(right)) for left, right in prepared_gt.edges)
+                ),
+                nodes=tuple(sorted(str(node) for node in prepared_gt.nodes)),
+            )
+        )
+    return result
+
+
+@functools.lru_cache(maxsize=4)
 def _build_staged_structural_program_split_manifest_cached(
     *,
-    data_root_str: str,
-    case_ids_key: tuple[str, ...] | None,
-    held_out_skeleton_ids_key: tuple[str, ...] | None,
-    split_spec_json: str | None,
-    n_folds: int | None,
-    min_primitive_support_groups: int | None,
-    require_test_cases: bool,
+    split_spec_json: str,
     function_identity: tuple[int, ...],
 ) -> StructuralProgramSplitManifest:
     del function_identity
-    data_root = Path(data_root_str) if data_root_str else None
-    held_out_skeleton_ids = (
-        None
-        if held_out_skeleton_ids_key is None
-        else tuple(held_out_skeleton_ids_key)
+    split_spec = json.loads(split_spec_json)
+    _, held_out_case_ids, dropped_case_ids = _validated_split_spec(split_spec)
+    del held_out_case_ids
+    # Dropped cases are removed before any analysis.
+    case_ids = retained_case_ids(dropped_case_ids)
+    with progress_stage(
+        "Evaluation split: ground-truth circuits",
+        details=f"n_cases={len(case_ids)}",
+    ):
+        circuit_cases = _load_official_ground_truth_circuit_cases(case_ids)
+    with progress_stage(
+        "Evaluation split: exact circuit classes",
+        details=f"n_cases={len(circuit_cases)}",
+    ):
+        exact_classes = build_exact_circuit_classes(circuit_cases)
+    with progress_stage(
+        "Evaluation split: program analyses",
+        details=f"n_cases={len(case_ids)}",
+    ):
+        analyses = analyze_interpbench_cases(case_ids)
+    behavior_spec = split_spec["behavior_distance"]
+    assert isinstance(behavior_spec, Mapping)
+    with progress_stage(
+        "Evaluation split: behavior distances",
+        details=f"n_cases={len(case_ids)} samples={BEHAVIOR_DISTANCE_SAMPLE_SIZE}",
+    ):
+        behavior_report = build_behavior_distance_report(
+            case_ids,
+            seed=int(behavior_spec["seed"]),
+        )
+    return build_structural_program_split_manifest(
+        analyses,
+        exact_classes=exact_classes,
+        split_spec=split_spec,
+        behavior_distance_report=behavior_report,
     )
-    split_spec = None if split_spec_json is None else json.loads(split_spec_json)
-    resolved_split_spec = split_spec
-    if resolved_split_spec is None and held_out_skeleton_ids is None:
-        resolved_split_spec = load_structural_split_spec(default_structural_split_spec_path())
-    resolved_case_ids = (
-        list(case_ids_key)
-        if case_ids_key is not None
-        else (
-            canonical_interpbench_case_ids(include_ioi=False)
-            + validated_additional_tracrbench_case_ids(require_validated_cases=True)
-        )
-    )
-    analysis_case_ids = [
-        case_id
-        for case_id in resolved_case_ids
-        if not is_non_rasp_interpbench_case(case_id)
-    ]
-    if not analysis_case_ids:
-        raise ValueError("Expected at least one non-IOI staged InterpBench-style case.")
-    with progress_stage(
-        "staged structural split load cases",
-        details=f"n_cases={len(analysis_case_ids)}",
-    ):
-        cases = load_staged_circuit_cases(
-            data_root=data_root,
-            include_case_ids=analysis_case_ids,
-            recover_exact_nodes=True,
-        )
-    available_case_ids = {case.case_id for case in cases}
-    missing_case_ids = [
-        case_id for case_id in analysis_case_ids if case_id not in available_case_ids
-    ]
-    if missing_case_ids:
-        preview = ", ".join(missing_case_ids[:8])
-        if len(missing_case_ids) > 8:
-            preview += ", ..."
-        raise ValueError(
-            "Staged structural split cases are missing required edges.pkl artifacts: "
-            f"{preview}."
-        )
-    with progress_stage(
-        "staged structural split exact classes",
-        details=f"n_cases={len(cases)}",
-    ):
-        exact_classes = build_exact_circuit_classes(cases)
-    with progress_stage(
-        "staged structural split program analyses",
-        details=f"n_cases={len(analysis_case_ids)}",
-    ):
-        analyses = analyze_interpbench_cases(analysis_case_ids)
-    with progress_stage(
-        "staged structural split manifest assembly",
-        details=f"n_analyses={len(analyses)}",
-    ):
-        return build_structural_program_split_manifest(
-            analyses,
-            exact_classes=exact_classes,
-            held_out_skeleton_ids=held_out_skeleton_ids,
-            split_spec=resolved_split_spec,
-            n_folds=n_folds,
-            min_primitive_support_groups=min_primitive_support_groups,
-            require_test_cases=require_test_cases,
-        )
 
 
-def build_staged_structural_program_split_manifest(
-    *,
-    data_root: Path | None = None,
-    case_ids: Sequence[str] | None = None,
-    held_out_skeleton_ids: Sequence[str] | None = None,
-    split_spec: Mapping[str, object] | None = None,
-    n_folds: int | None = None,
-    min_primitive_support_groups: int | None = None,
-    require_test_cases: bool = True,
-) -> StructuralProgramSplitManifest:
-    """Build the structural split directly from staged benchmark cases."""
-    case_ids_key = (
-        None if case_ids is None else tuple(str(case_id) for case_id in case_ids)
-    )
-    held_out_skeleton_ids_key = (
-        None
-        if held_out_skeleton_ids is None
-        else tuple(str(skeleton_id) for skeleton_id in held_out_skeleton_ids)
-    )
-    split_spec_json = (
-        None
-        if split_spec is None
-        else json.dumps(dict(split_spec), sort_keys=True)
-    )
+def build_staged_structural_program_split_manifest() -> StructuralProgramSplitManifest:
+    """Build the evaluation split from its specification by analyzing every case that is not dropped."""
+    resolved_split_spec = load_structural_split_spec()
+    _validated_split_spec(resolved_split_spec)
     return _build_staged_structural_program_split_manifest_cached(
-        data_root_str="" if data_root is None else str(Path(data_root)),
-        case_ids_key=case_ids_key,
-        held_out_skeleton_ids_key=held_out_skeleton_ids_key,
-        split_spec_json=split_spec_json,
-        n_folds=n_folds,
-        min_primitive_support_groups=min_primitive_support_groups,
-        require_test_cases=require_test_cases,
+        split_spec_json=json.dumps(
+            resolved_split_spec,
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
         function_identity=(
-            id(canonical_interpbench_case_ids),
-            id(validated_additional_tracrbench_case_ids),
-            id(load_staged_circuit_cases),
+            id(canonical_interpbench_case_ids_by_source),
+            id(load_additional_tracrbench_program_source),
+            id(_load_official_ground_truth_circuit_cases),
             id(build_exact_circuit_classes),
             id(analyze_interpbench_cases),
+            id(build_behavior_distance_report),
             id(build_structural_program_split_manifest),
-            id(load_structural_split_spec),
-            id(default_structural_split_spec_path),
         ),
     )
 
@@ -1628,14 +2118,13 @@ def build_staged_structural_program_split_manifest(
 def default_staged_structural_case_bank_ids(
     *,
     include_ioi: bool = False,
-    data_root: Path | None = None,
-    split_spec: Mapping[str, object] | None = None,
 ) -> list[str]:
-    """Return the staged case bank in its fixed order."""
+    """Return the cross-validation and held-out case IDs in case list order.
+
+    With ``include_ioi``, the list also contains the IOI case if its model files are present.
+    """
     ordered_case_ids = canonical_interpbench_case_ids(include_ioi=include_ioi)
-    ordered_case_ids.extend(
-        validated_additional_tracrbench_case_ids(require_validated_cases=True)
-    )
+    ordered_case_ids.extend(ADDITIONAL_TRACRBENCH_CASE_IDS)
     staged_ioi_case_ids = (
         {
             case_id
@@ -1645,16 +2134,7 @@ def default_staged_structural_case_bank_ids(
         if include_ioi
         else set()
     )
-    structural_case_ids = [
-        case_id
-        for case_id in ordered_case_ids
-        if not is_non_rasp_interpbench_case(case_id)
-    ]
-    manifest = build_staged_structural_program_split_manifest(
-        data_root=data_root,
-        case_ids=structural_case_ids,
-        split_spec=split_spec,
-    )
+    manifest = load_structural_program_split_record()
     maintained_case_ids = set(manifest.trainval_case_ids) | set(manifest.test_case_ids)
     return [
         case_id
@@ -1668,109 +2148,44 @@ def default_staged_structural_case_bank_ids(
     ]
 
 
-def build_case_program_analyses(
-    cases: Sequence[object],
-) -> list[ProgramCaseAnalysis]:
-    """Build program analyses from ordered case-like objects with ``case_id``."""
-    ordered_case_ids = sorted(
-        {str(getattr(case, "case_id")) for case in cases},
-        key=_case_sort_key,
-    )
-    return analyze_interpbench_cases(ordered_case_ids)
-
-
-def _same_group_case_ids(
-    analyses: Sequence[ProgramCaseAnalysis],
-    *,
-    attr_name: str,
-) -> dict[str, tuple[str, ...]]:
-    groups = defaultdict(list)
-    for analysis in analyses:
-        groups[str(getattr(analysis, attr_name))].append(analysis.case_id)
-    related: dict[str, tuple[str, ...]] = {}
-    for analysis in analyses:
-        same = [
-            case_id
-            for case_id in groups[str(getattr(analysis, attr_name))]
-            if case_id != analysis.case_id
-        ]
-        related[analysis.case_id] = tuple(sorted(same, key=_case_sort_key))
-    return related
-
-
-def find_same_template_case_ids(
-    analyses: Sequence[ProgramCaseAnalysis],
-) -> dict[str, tuple[str, ...]]:
-    return _same_group_case_ids(analyses, attr_name="template_hash")
-
-
-def find_same_skeleton_case_ids(
-    analyses: Sequence[ProgramCaseAnalysis],
-) -> dict[str, tuple[str, ...]]:
-    return _same_group_case_ids(analyses, attr_name="skeleton_hash")
-
-
-def find_shared_subroutine_case_ids(
-    analyses: Sequence[ProgramCaseAnalysis],
-) -> dict[str, tuple[str, ...]]:
-    """Return cases sharing at least one normalized helper-body hash."""
-    related: dict[str, list[str]] = {analysis.case_id: [] for analysis in analyses}
-    for index, left in enumerate(analyses):
-        left_helpers = set(left.helper_hashes)
-        if not left_helpers:
-            continue
-        for right in analyses[index + 1 :]:
-            if left_helpers & set(right.helper_hashes):
-                related[left.case_id].append(right.case_id)
-                related[right.case_id].append(left.case_id)
-    return {
-        case_id: tuple(sorted(case_ids, key=_case_sort_key))
-        for case_id, case_ids in related.items()
-    }
-
-
-def default_structural_split_spec_path() -> Path:
-    return get_repo_root() / "config" / "interpbench_structural_split.json"
-
-
-def load_structural_split_spec(path: str | Path | None = None) -> dict[str, object]:
-    resolved = default_structural_split_spec_path() if path is None else Path(path)
+def load_structural_split_spec(split_name: str | None = None) -> dict[str, object]:
+    """Load the specification of the evaluation split."""
+    resolved, _record_path = structural_split_paths(split_name)
     payload = json.loads(resolved.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
-        raise TypeError(f"Expected split spec {resolved} to decode to a dict.")
+        raise TypeError(f"Expected split specification {resolved} to decode to a dict.")
     canonicalizer_version = int(
         payload.get("canonicalizer_version", STRUCTURAL_SPLIT_CANONICALIZER_VERSION)
     )
     if canonicalizer_version != STRUCTURAL_SPLIT_CANONICALIZER_VERSION:
         raise ValueError(
-            f"Structural split spec {resolved} targets canonicalizer version "
+            f"Split specification {resolved} has canonicalizer_version "
             f"{canonicalizer_version}, but the code expects "
             f"{STRUCTURAL_SPLIT_CANONICALIZER_VERSION}."
         )
     return payload
 
 
-__all__ = [
-    "ProgramCaseAnalysis",
-    "ProgramSourceBundle",
-    "SOURCE_LABELS",
-    "StructuralProgramFold",
-    "StructuralProgramSplitManifest",
-    "analyze_interpbench_case",
-    "analyze_interpbench_cases",
-    "build_case_program_analyses",
-    "build_feature_bank_structural_program_split_manifest",
-    "build_leakage_group_ids",
-    "build_staged_structural_program_split_manifest",
-    "build_structural_program_split_manifest",
-    "default_staged_structural_case_bank_ids",
-    "default_structural_split_spec_path",
-    "find_same_skeleton_case_ids",
-    "find_same_template_case_ids",
-    "find_shared_subroutine_case_ids",
-    "is_non_rasp_interpbench_case",
-    "load_program_source_bundle",
-    "load_structural_split_spec",
-    "skeleton_groups",
-    "template_groups",
-]
+def load_structural_program_split_record(
+    split_name: str | None = None,
+) -> StructuralProgramSplitManifest:
+    """Load the split record and validate it against its specification."""
+    _spec_path, resolved = structural_split_paths(split_name)
+    try:
+        payload = json.loads(resolved.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f"No split record found at {resolved}. Build it with "
+            "scripts/inspect_structural_split.py --build-record."
+        ) from exc
+    if not isinstance(payload, Mapping):
+        raise TypeError(f"Expected split record {resolved} to decode to a mapping.")
+    return validate_structural_program_split_record(
+        payload, split_spec=load_structural_split_spec(split_name)
+    )
+
+
+def heldout_case_ids(split_name: str | None = None) -> tuple[str, ...]:
+    """Return the held-out case IDs of the split record in order."""
+    record = load_structural_program_split_record(split_name)
+    return tuple(str(case_id) for case_id in record.test_case_ids)

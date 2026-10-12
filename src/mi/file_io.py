@@ -1,37 +1,26 @@
-"""Portable file I/O helpers shared by artifact contracts."""
+"""Hash files and write text and JSON files atomically."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import os
-from pathlib import Path
 import tempfile
+from pathlib import Path
 from typing import Any
 
 
-def sha256_file(
-    path: Path | str,
-    *,
-    chunk_bytes: int = 1 << 20,
-) -> str:
-    """Return the SHA256 digest for one file without loading it all at once."""
-    resolved_path = Path(path)
-    digest = hashlib.sha256()
-    with resolved_path.open("rb") as handle:
-        while True:
-            chunk = handle.read(chunk_bytes)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest()
+def sha256_file(path: Path | str) -> str:
+    """Return the SHA-256 hex digest of a file."""
+    with Path(path).open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 def atomic_write_text(
     path: Path | str,
     text: str,
 ) -> Path:
-    """Atomically write text by replacing the destination after a temp write."""
+    """Write text to a temporary file in the same directory, then replace ``path`` with it."""
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     temp_path: Path | None = None
@@ -67,7 +56,7 @@ def atomic_write_json(
     sort_keys: bool = False,
     allow_nan: bool = True,
 ) -> Path:
-    """Atomically write JSON using the canonical text-write helper."""
+    """Write JSON atomically."""
     text = json.dumps(
         data,
         indent=indent,
@@ -75,6 +64,3 @@ def atomic_write_json(
         allow_nan=allow_nan,
     )
     return atomic_write_text(path, text)
-
-
-__all__ = ["atomic_write_json", "atomic_write_text", "sha256_file"]
